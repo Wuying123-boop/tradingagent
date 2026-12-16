@@ -21,10 +21,7 @@ dependencies = [
     "pandas>=3.0.6",
     "python-dotenv>=1.0.0",
     "pytz>=2025.2",
-    "questionary>=2.1.0",
     "requests>=2.32.4",
-    "rich>=14.0.0",
-    "typer>=0.21.0",
     "stockstats>=0.6.5",
     "typing-extensions>=4.14.0",
     "yfinance>=1.7.0",
@@ -37,8 +34,6 @@ dev = [
     "pytest>=8.0",
     "pytest-subtests>=0.13",
 ]
-# The desktop app is an Electron shell (electron/) that spawns
-# `python -m desktop` as a stdio host; no Python GUI dependency is needed.
 # Amazon Bedrock support (AWS SigV4 auth + boto3). Optional so the core install
 # stays lean: pip install "tradingagents[bedrock]".
 bedrock = [
@@ -54,19 +49,24 @@ cn = [
 web = [
     "flask>=3.0",
 ]
+# Optional AKQuant event-driven backtest engine for the quant factor curve;
+# without it the quant factor uses the built-in weekly replay.
+akquant = [
+    "akquant>=0.4.20,<0.5",
+]
 
 [project.scripts]
-tradingagents = "cli.main:app"
+tradingagents-web = "web.__main__:main"
 
 [tool.setuptools.dynamic]
 version = {attr = "tradingagents.__version__"}
 
 [tool.setuptools.packages.find]
-include = ["tradingagents*", "cli*", "desktop*", "web*"]
+include = ["tradingagents*", "web*"]
 
 [tool.setuptools.package-data]
-cli = ["static/*"]
 tradingagents = ["assets/*.svg"]
+"tradingagents.quant_factor" = ["*.yaml"]
 web = ["templates/*", "static/*"]
 
 [tool.pytest.ini_options]
@@ -84,7 +84,9 @@ filterwarnings = [
 [tool.ruff]
 line-length = 100
 target-version = "py311"
-extend-exclude = ["results"]
+# results/ 是运行产物；quant_factor/engine 是随包发布的第三方引擎源码，
+# 保持与上游一致，不做本仓库风格改写。
+extend-exclude = ["results", "tradingagents/quant_factor/engine"]
 
 [tool.ruff.lint]
 # Standard "good defaults" rule set (pyflakes + pycodestyle + isort + bugbear +

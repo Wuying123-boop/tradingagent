@@ -37,14 +37,18 @@ DATA_PRESETS: dict[str, dict] = {
             "core_stock_apis": "tencent,eastmoney,sina,yfinance",
             "technical_indicators": "tencent,eastmoney,sina,yfinance",
             "fundamental_data": "akshare,sec_edgar,yfinance",
-            "news_data": "sina,akshare,yfinance",
+            "news_data": "sina,akshare,sec_edgar,yfinance",
+            "news_archive": "gdelt,newsapi",
             "macro_data": "akshare,fred",
             "prediction_markets": "polymarket",
+            "fund_flows": "akshare",
+            "earnings_calendar": "eastmoney,baidu",
         },
         "tool_vendors": {
             # 全球新闻走国内快讯源；新浪和 AKShare 只服务个股新闻，
             # 对这个工具会被跳过。
             "get_global_news": "eastmoney,yfinance",
+            "get_global_news_archive": "gdelt,newsapi",
         },
         "global_news_queries": CN_GLOBAL_NEWS_QUERIES,
     },

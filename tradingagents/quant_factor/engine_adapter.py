@@ -1,21 +1,22 @@
-"""从 TradingAgents 到 FinRL-Trading Adaptive Rotation 引擎的桥接。
+"""把包内 Adaptive Rotation 引擎桥接到量化因子分析师。
 
-引擎位于兄弟仓库，惰性导入：只有真正请求量化因子计算时才把 FinRL
-项目根目录放进 ``sys.path``，因此其他每次运行都不为这层集成付出任何代价。
+引擎源码（``quant_factor/engine``）与策略 YAML 随本包一起发布，不再依赖
+外部的 FinRL-Trading 检出目录：即使那份源码被删除，量化因子仍可正常计算。
+导入是惰性的——只有真正请求量化因子计算时才加载引擎模块，其他运行不为
+这层集成付出任何代价。
 
 数据始终来自 TradingAgents 数据层（``load_ohlcv``，yfinance 供应商），
-截断到交易日——绝不使用 FinRL 项目自带的数据流水线。引擎的磁盘输出
+截断到交易日——绝不使用任何项目自带的数据流水线。引擎的磁盘输出
 通过向它提供改写过的 YAML 配置副本而重定向到 TA 缓存，因此运行
-永远不会写入 FinRL 检出目录。
+永远不会写入包目录。
 """
 
 from __future__ import annotations
 
 import copy
-import importlib
+import io
 import logging
 import os
-import sys
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from pathlib import Path
 
@@ -23,6 +24,7 @@ import pandas as pd
 import yaml
 
 from tradingagents.dataflows.config import get_config
+from tradingagents.dataflows.router import route_to_vendor
 from tradingagents.dataflows.vendors.yahoo.ohlcv import load_ohlcv
 from tradingagents.default_config import QUANT_FACTOR_DEFAULTS
 
@@ -30,7 +32,8 @@ from .schemas import QuantFactorResult
 
 logger = logging.getLogger(__name__)
 
-_ENGINE_MODULE = "src.strategies.adaptive_rotation.adaptive_rotation_engine"
+# 随包发布的轮换策略配置；未显式指定路径时使用它。
+_BUNDLED_ROTATION_CONFIG = Path(__file__).resolve().parent / "rotation_config.yaml"
 
 # 引擎的市场状态检测离不开这些序列。
 _REQUIRED_MARKET_SYMBOLS = ("^GSPC", "^VIX")
@@ -55,38 +58,34 @@ def resolve_cache_dir(cfg: dict) -> Path:
     return path
 
 
-def import_engine_class(cfg: dict):
-    """从配置的 FinRL 检出目录导入 ``AdaptiveRotationEngine``。
+def import_engine_class(cfg: dict | None = None):
+    """随包发布的 ``AdaptiveRotationEngine``。
 
-    检出目录不存在或其依赖未安装时，抛出带可操作提示的 QuantFactorError。
+    引擎的第三方依赖（pydantic / numpy / pandas-market-calendars 等）缺失时，
+    抛出带安装提示的 QuantFactorError。
     """
-    project_path = Path(cfg["finrl_project_path"])
-    if not project_path.is_dir():
-        raise QuantFactorError(
-            f"FinRL project path does not exist: {project_path}. Set "
-            "quant_factor.finrl_project_path (or TRADINGAGENTS_QUANT_FACTOR_FINRL_PATH) "
-            "to the FinRL-Trading repository root."
-        )
-    root = str(project_path)
-    if root not in sys.path:
-        sys.path.insert(0, root)
     try:
-        module = importlib.import_module(_ENGINE_MODULE)
+        from .engine import AdaptiveRotationEngine
     except ImportError as exc:
         raise QuantFactorError(
-            f"could not import the FinRL adaptive rotation engine from {root}: {exc}. "
-            "Install the FinRL project's dependencies into this environment (e.g. "
-            "`pip install -e <finrl>` or at least `pip install pandas_market_calendars "
-            "pyyaml pydantic`)."
+            f"quant factor engine unavailable: {exc}. Install its dependencies "
+            "(pip install pydantic numpy pandas-market-calendars pyyaml)."
         ) from exc
-    return module.AdaptiveRotationEngine
+    return AdaptiveRotationEngine
+
+
+def rotation_config_path(cfg: dict) -> Path:
+    """本次运行使用的轮换 YAML：显式配置优先，否则用随包内置的那份。"""
+    configured = str(cfg.get("finrl_rotation_config") or "").strip()
+    if not configured:
+        return _BUNDLED_ROTATION_CONFIG
+    path = Path(configured).expanduser()
+    return path if path.is_absolute() else (Path.cwd() / path)
 
 
 def load_rotation_yaml(cfg: dict) -> dict:
     """轮换策略的 YAML 配置，以普通 dict 形式返回（路径不做改动）。"""
-    config_path = Path(cfg["finrl_rotation_config"])
-    if not config_path.is_absolute():
-        config_path = Path(cfg["finrl_project_path"]) / config_path
+    config_path = rotation_config_path(cfg)
     if not config_path.is_file():
         raise QuantFactorError(f"rotation config not found: {config_path}")
     try:
@@ -99,15 +98,38 @@ def load_rotation_yaml(cfg: dict) -> dict:
     return data
 
 
+def fallback_symbols(rotation_yaml: dict) -> tuple[str, ...]:
+    """策略回退组合里的可交易标的（不在资产分组中，但可能获得权重）。"""
+    fallback = ((rotation_yaml.get("portfolio") or {}).get("fallback") or {})
+    return tuple(
+        str(symbol) for symbol in (fallback.get("symbols") or []) if str(symbol).strip()
+    )
+
+
 def rotation_universe(rotation_yaml: dict) -> tuple[list[str], dict[str, str]]:
-    """引擎需要的全部 symbol，以及 symbol → 资产分组的映射。"""
+    """引擎需要的全部 symbol，以及 symbol → 资产分组的映射。
+
+    除分组标的与市场状态序列外，也包含回退组合的标的：它们可能获得权重，
+    因此行情与回测数据都必须覆盖，否则曲线统计会漏算这部分仓位。
+    """
     symbol_to_group: dict[str, str] = {}
     for group_name, group in rotation_yaml.get("asset_groups", {}).items():
         for symbol in group.get("symbols", []) or []:
             symbol_to_group.setdefault(symbol, group_name)
     symbols = set(symbol_to_group)
     symbols.update(required_market_symbols(rotation_yaml))
+    symbols.update(fallback_symbols(rotation_yaml))
     return sorted(symbols), symbol_to_group
+
+
+def tradeable_symbols(rotation_yaml: dict) -> list[str]:
+    """会实际获得权重的标的：分组标的 + 回退组合。"""
+    groups = {
+        symbol
+        for group in (rotation_yaml.get("asset_groups") or {}).values()
+        for symbol in (group.get("symbols") or [])
+    }
+    return sorted(groups | set(fallback_symbols(rotation_yaml)))
 
 
 def required_market_symbols(rotation_yaml: dict) -> tuple[str, ...]:
@@ -129,6 +151,48 @@ def _daily_to_weekly(close: pd.Series) -> pd.Series:
     return weekly
 
 
+def _parse_vendor_csv(text: str) -> pd.DataFrame:
+    """把 ``route_to_vendor("get_stock_data")`` 的 CSV 输出解析成日线帧。"""
+    lines = [
+        line
+        for line in str(text or "").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    if not lines:
+        raise ValueError("empty vendor output")
+    frame = pd.read_csv(io.StringIO("\n".join(lines)))
+    required = {"Date", "Open", "High", "Low", "Close", "Volume"}
+    if not required <= set(frame.columns):
+        raise ValueError(f"vendor output lacks OHLCV columns: {list(frame.columns)}")
+    frame["Date"] = pd.to_datetime(frame["Date"], errors="coerce")
+    frame = frame.dropna(subset=["Date"])
+    for column in ("Open", "High", "Low", "Close", "Volume"):
+        frame[column] = pd.to_numeric(frame[column], errors="coerce")
+    frame = frame.dropna(subset=["Close"]).sort_values("Date")
+    if frame.empty:
+        raise ValueError("vendor output has no usable rows")
+    return frame
+
+
+def _load_daily_frame(symbol: str, trade_date: str, history_years: int) -> pd.DataFrame:
+    """日线 OHLCV：Yahoo 优先（有磁盘缓存），失败时回落到配置的供应商链。"""
+    try:
+        return load_ohlcv(symbol, as_of_date=trade_date)
+    except Exception as primary_exc:
+        start = (
+            pd.Timestamp(trade_date).normalize() - pd.DateOffset(years=history_years)
+        ).strftime("%Y-%m-%d")
+        try:
+            text = route_to_vendor("get_stock_data", symbol, start, trade_date)
+            return _parse_vendor_csv(text)
+        except Exception as fallback_exc:
+            raise QuantFactorError(
+                f"no usable daily OHLCV for {symbol} as of {trade_date}: "
+                f"{type(primary_exc).__name__}: {primary_exc}; fallback: "
+                f"{type(fallback_exc).__name__}: {fallback_exc}"
+            ) from fallback_exc
+
+
 def fetch_weekly_price_data(
     symbols: list[str],
     trade_date: str,
@@ -146,7 +210,7 @@ def fetch_weekly_price_data(
     weekly: dict[str, pd.Series] = {}
     for symbol in symbols:
         try:
-            frame = load_ohlcv(symbol, as_of_date=trade_date)
+            frame = _load_daily_frame(symbol, trade_date, history_years)
         except Exception as exc:
             if symbol in required:
                 raise QuantFactorError(
@@ -172,7 +236,7 @@ def fetch_weekly_price_data(
 def align_weekly(weekly: dict[str, pd.Series]) -> dict[str, pd.Series]:
     """把所有序列对齐到各周日期并集，空档用前值填充。
 
-    复刻 FinRL 预处理器中的 ``align_symbols_to_common_dates``，
+    复刻引擎预处理器中的 ``align_symbols_to_common_dates``，
     前向填充最多只跨两个连续空档。
     """
     all_dates = pd.DatetimeIndex([])
@@ -182,23 +246,81 @@ def align_weekly(weekly: dict[str, pd.Series]) -> dict[str, pd.Series]:
     return {symbol: series.reindex(all_dates).ffill(limit=2) for symbol, series in weekly.items()}
 
 
+def _daily_to_weekly_ohlcv(frame: pd.DataFrame) -> pd.DataFrame:
+    """日线 OHLCV 聚合为周线 OHLCV，标签取该周最后一个交易日。"""
+    frame = frame.copy()
+    frame["Date"] = pd.to_datetime(frame["Date"])
+    frame = frame.sort_values("Date")
+    frame["_week"] = frame["Date"].dt.to_period("W-FRI")
+    return (
+        frame.groupby("_week")
+        .agg({
+            "Date": "last",
+            "Open": "first",
+            "High": "max",
+            "Low": "min",
+            "Close": "last",
+            "Volume": "sum",
+        })
+        .reset_index(drop=True)
+    )
+
+
+def fetch_weekly_ohlcv(
+    symbols: list[str],
+    trade_date: str,
+    history_years: int,
+    required: tuple[str, ...] = (),
+) -> dict[str, pd.DataFrame]:
+    """每个 symbol 的周线 OHLCV，供事件驱动回测使用。
+
+    与 :func:`fetch_weekly_price_data` 一样截断到 ``trade_date``；
+    可交易 symbol 失败会记警告并丢弃，``required`` 失败则中止。
+    """
+    trade_ts = pd.Timestamp(trade_date).normalize()
+    start_ts = trade_ts - pd.DateOffset(years=history_years)
+    weekly: dict[str, pd.DataFrame] = {}
+    for symbol in symbols:
+        try:
+            frame = _load_daily_frame(symbol, trade_date, history_years)
+        except Exception as exc:
+            if symbol in required:
+                raise QuantFactorError(
+                    f"no usable OHLCV for required symbol {symbol} as of {trade_date}: {exc}"
+                ) from exc
+            logger.warning("dropping %s from the backtest universe: %s", symbol, exc)
+            continue
+        frame = frame.copy()
+        frame["Date"] = pd.to_datetime(frame["Date"])
+        frame = frame[(frame["Date"] >= start_ts) & (frame["Date"] <= trade_ts)]
+        if frame.empty:
+            if symbol in required:
+                raise QuantFactorError(
+                    f"no price history for {symbol} in the {history_years}y window"
+                )
+            logger.warning("dropping %s: no price history in the window", symbol)
+            continue
+        weekly[symbol] = _daily_to_weekly_ohlcv(frame)
+    return weekly
+
+
 def isolated_config_path(rotation_yaml: dict, cache_dir: Path) -> Path:
     """写出一份输出路径全部指向 TA 缓存的轮换 YAML 副本。
 
     引擎收到的是这份改写后的副本，因此它持久化的任何 state/audit/weights
-    文件都落在 TA 缓存目录下，而不是 FinRL 检出目录。
+    文件都落在 TA 缓存目录下，而不是随包源码目录。
     仅当内容变化时才重写该文件。
     """
     isolated = copy.deepcopy(rotation_yaml)
-    output_root = cache_dir / "finrl_output"
+    output_root = cache_dir / "engine_output"
     paths = isolated.setdefault("paths", {})
     paths["output_root"] = str(output_root)
     paths["state_dir"] = str(output_root / "state" / "adaptive_rotation")
     paths["audit_dir"] = str(output_root / "audit" / "adaptive_rotation")
     paths["weights_dir"] = str(output_root / "weights" / "adaptive_rotation")
-    # 适配器在内存中供价格，从不读 FinRL 的 CSV 存储；
+    # 适配器在内存中供价格，从不读引擎的 CSV 存储；
     # 把 data_root 指向缓存内目录，使任何路径都不会解析进
-    # FinRL 目录树。
+    # 随包源码目录。
     paths["data_root"] = str(output_root / "data")
     target = cache_dir / "adaptive_rotation_ta.yaml"
     rendered = yaml.safe_dump(isolated, default_flow_style=False, sort_keys=False)
@@ -272,7 +394,7 @@ def _extract_result(
 def compute_quant_factor(ticker: str, trade_date: str, cfg: dict | None = None) -> QuantFactorResult:
     """截至 trade_date，ticker 在 Adaptive Rotation 策略中的位置。
 
-    确定性：价格来自截断到 trade_date 的 TA 数据层，全部数字来自 FinRL
+    确定性：价格来自截断到 trade_date 的 TA 数据层，全部数字来自内置
     引擎运行。任何失败都抛出 QuantFactorError；分析师节点会把它变成
     缺失报告的标记，而不是中止整次运行。
     """

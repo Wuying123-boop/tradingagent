@@ -1,12 +1,13 @@
 """Insider filings and prediction-market odds are bounded by the run's trade date.
 
 Neither tool takes a date from the model, so the run's trade_date is injected from
-graph state. Insider filings carry dates and are filtered to it; Polymarket serves
-only live odds, so a historical run withholds them.
+graph state. Insider filings carry dates and are filtered to it; Polymarket uses
+point-in-time history for historical runs and live odds for the current run.
 """
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from unittest import mock
 
 import pandas as pd
@@ -42,10 +43,26 @@ def test_yfinance_insider_without_a_date_is_unfiltered():
 
 
 @pytest.mark.unit
-def test_polymarket_withholds_live_odds_from_a_historical_run():
-    with mock.patch.object(polymarket, "_request", side_effect=AssertionError("must not fetch")):
+def test_polymarket_uses_point_in_time_odds_for_a_historical_run():
+    market = {
+        "question": "Fed cut by year end?",
+        "outcomes": '["Yes", "No"]',
+        "clobTokenIds": '["yes-token", "no-token"]',
+        "startDate": "2025-01-01T00:00:00Z",
+        "endDate": "2025-12-31T00:00:00Z",
+        "closed": False,
+        "volumeNum": 1_000,
+    }
+    observed = datetime(2025, 5, 30, 12, tzinfo=UTC)
+    with mock.patch.object(
+        polymarket, "_request", return_value={"events": [{"markets": [market]}]}
+    ) as search, mock.patch.object(
+        polymarket, "_price_point", return_value=(0.62, observed)
+    ):
         out = polymarket.get_prediction_markets("Fed rate cut", as_of_date="2025-06-01")
-    assert "withheld" in out
+    search.assert_called_once()
+    assert "as of 2025-06-01" in out
+    assert "Yes 62%" in out
 
 
 @pytest.mark.unit

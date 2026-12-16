@@ -29,6 +29,7 @@ from tradingagents.agents.structured import (
     invoke_structured_or_freetext,
 )
 from tradingagents.agents.tools import get_news
+from tradingagents.dataflows.vendors.akshare.sentiment import get_attention_block
 from tradingagents.dataflows.vendors.guba import fetch_guba_posts, guba_code
 from tradingagents.dataflows.vendors.reddit import (
     CRYPTO_SUBREDDITS,
@@ -78,6 +79,8 @@ def create_sentiment_analyst(llm):
             if guba_code(ticker)
             else ""
         )
+        # 东财关注度：A 股用户关注指数/机构参与度（带日期），港股人气榜（仅实时）。
+        attention_block = get_attention_block(ticker, end_date)
 
         # 【角色 Prompt】把新闻、StockTwits、Reddit 数据块拼进系统提示，
         # 并附上多空比例、跨源背离、数据局限等分析规则与结构化输出字段
@@ -89,6 +92,7 @@ def create_sentiment_analyst(llm):
             stocktwits_block=stocktwits_block,
             reddit_block=reddit_block,
             guba_block=guba_block,
+            attention_block=attention_block,
             subreddits=subreddits,
         )
 
@@ -146,6 +150,7 @@ def _build_system_message(
     stocktwits_block: str,
     reddit_block: str,
     guba_block: str = "",
+    attention_block: str = "",
     subreddits: tuple[str, ...] = DEFAULT_SUBREDDITS,
 ) -> str:
     """【角色 Prompt 组装】把预取的数据块拼成情绪分析师的系统提示。
@@ -175,6 +180,17 @@ def _build_system_message(
 {guba_block}
 <end_of_guba>
 """
+    attention_section = ""
+    if attention_block:
+        attention_section = f"""
+### 东方财富关注度 —— 注意力指标（A 股带历史日期；港股仅实时）
+用户关注指数、机构参与度或人气排名。它们衡量“有多少人在看”，不是看多/看空方向：
+请把它当作仓位拥挤度与关注度的背景，而不是情绪方向本身。
+
+<start_of_attention>
+{attention_block}
+<end_of_attention>
+"""
     return f"""你是一名金融市场情绪分析师。你的任务是为 {ticker} 写一份覆盖 {start_date} 至 {end_date} 期间的全面情绪报告，基于已经为你收集好的三个互补数据源。
 
 ## 数据来源（已预取，就在本提示中）
@@ -192,7 +208,7 @@ def _build_system_message(
 <start_of_stocktwits>
 {stocktwits_block}
 <end_of_stocktwits>
-{guba_section}
+{guba_section}{attention_section}
 ### Reddit 帖子 —— {", ".join(f"r/{sub}" for sub in subreddits)}（过去 7 天）
 社区讨论，不含点赞或评论数。各 subreddit 的性格很重要（{character}）。
 

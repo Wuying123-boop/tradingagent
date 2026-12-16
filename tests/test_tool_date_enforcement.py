@@ -62,6 +62,9 @@ DATED_TOOLS = [
     tools.get_indicators,
     tools.get_macro_indicators,
     tools.get_verified_market_snapshot,
+    tools.get_quant_factor_report,
+    tools.get_fund_flows,
+    tools.get_earnings_calendar,
 ]
 
 
@@ -75,6 +78,7 @@ INSTRUMENT_TOOLS = [
     tools.get_stock_data, tools.get_indicators, tools.get_verified_market_snapshot,
     tools.get_fundamentals, tools.get_balance_sheet, tools.get_cashflow,
     tools.get_income_statement, tools.get_news, tools.get_insider_transactions,
+    tools.get_quant_factor_report, tools.get_earnings_calendar,
 ]
 
 
@@ -123,6 +127,12 @@ def test_statement_tool_with_omitted_date_uses_the_run_date():
 def test_future_curr_date_from_the_model_is_clamped():
     args = _run(tools.get_fundamentals, {"curr_date": "2026-09-14"}, tools)
     assert args == ("get_fundamentals", "NVDA", TRADE_DATE)
+
+
+@pytest.mark.unit
+def test_the_earnings_calendar_uses_the_run_instrument_and_date():
+    args = _run(tools.get_earnings_calendar, {"curr_date": "2026-09-14"}, tools)
+    assert args == ("get_earnings_calendar", "NVDA", TRADE_DATE, 30, 60)
 
 
 @pytest.mark.unit

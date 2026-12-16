@@ -1,7 +1,12 @@
 from collections.abc import Iterable
 from dataclasses import dataclass
 
-from tradingagents.agents.analysts import fundamentals_analyst, market_analyst, news_analyst
+from tradingagents.agents.analysts import (
+    fundamentals_analyst,
+    market_analyst,
+    news_analyst,
+    quant_factor_analyst,
+)
 
 
 @dataclass(frozen=True)
@@ -44,10 +49,11 @@ ANALYST_NODE_SPECS: dict[str, AnalystNodeSpec] = {
         tools=fundamentals_analyst.TOOLS,
     ),
     "quant": AnalystNodeSpec(
-        # 在调用模型前确定性计算 FinRL 自适应轮动因子，因此没有工具。
+        # 通过 get_quant_factor_report 工具取回确定性证据，再撰写报告。
         key="quant",
         agent_node="Quant Factor Analyst",
         report_key="quant_factor_report",
+        tools=quant_factor_analyst.TOOLS,
     ),
 }
 

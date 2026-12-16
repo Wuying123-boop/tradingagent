@@ -5,6 +5,7 @@ All API access is mocked, so these run without a network connection.
 """
 import copy
 import unittest
+from datetime import UTC, datetime
 from unittest import mock
 
 import pytest
@@ -102,6 +103,70 @@ class PolymarketFormatTests(unittest.TestCase):
         with mock.patch.object(polymarket, "_request", return_value={"events": []}):
             out = polymarket.get_prediction_markets("obscure ticker", limit=6)
         self.assertIn("No open prediction markets", out)
+
+
+@pytest.mark.unit
+class PolymarketHistoricalTests(unittest.TestCase):
+    """Historical runs read point-in-time odds instead of withholding them."""
+
+    @staticmethod
+    def _market(question, *, start, end, closed=False, closed_time=None, volume=1_000):
+        return {
+            "question": question,
+            "outcomes": '["Yes", "No"]',
+            "clobTokenIds": '["yes-token", "no-token"]',
+            "startDate": start,
+            "endDate": end,
+            "closed": closed,
+            "closedTime": closed_time,
+            "volumeNum": volume,
+        }
+
+    def test_only_markets_open_at_the_analysis_date_are_used(self):
+        search = {"events": [{"markets": [
+            self._market("Open then?", start="2026-01-01T00:00:00Z",
+                         end="2026-12-31T00:00:00Z", volume=5_000),
+            self._market("Starts later?", start="2026-07-01T00:00:00Z",
+                         end="2026-12-31T00:00:00Z", volume=9_000),
+            self._market("Already ended?", start="2025-01-01T00:00:00Z",
+                         end="2026-05-01T00:00:00Z", volume=8_000),
+            self._market("Closed early?", start="2025-01-01T00:00:00Z",
+                         end="2026-12-31T00:00:00Z", closed=True,
+                         closed_time="2026-05-15T00:00:00Z", volume=7_000),
+        ]}]}
+        observed = datetime(2026, 5, 31, 12, tzinfo=UTC)
+        with mock.patch.object(polymarket, "_request", return_value=search), \
+                mock.patch.object(polymarket, "_price_point", return_value=(0.4, observed)):
+            out = polymarket.get_prediction_markets("anything", as_of_date="2026-06-01")
+        self.assertIn("Open then?", out)
+        self.assertNotIn("Starts later?", out)
+        self.assertNotIn("Already ended?", out)
+        self.assertNotIn("Closed early?", out)
+        self.assertIn("as of 2026-06-01", out)
+        self.assertIn("observed 2026-05-31", out)
+
+    def test_weekly_change_is_computed_from_history(self):
+        market = self._market("Open then?", start="2026-01-01T00:00:00Z",
+                              end="2026-12-31T00:00:00Z")
+        search = {"events": [{"markets": [market]}]}
+
+        def price(token, instant):
+            return (0.60 if instant >= datetime(2026, 6, 1, tzinfo=UTC) else 0.55,
+                    datetime(2026, 5, 31, 12, tzinfo=UTC))
+
+        with mock.patch.object(polymarket, "_request", return_value=search), \
+                mock.patch.object(polymarket, "_price_point", side_effect=price):
+            out = polymarket.get_prediction_markets("anything", as_of_date="2026-06-01")
+        self.assertIn("1-week +5.0pp", out)
+
+    def test_no_observation_reports_the_gap(self):
+        market = self._market("Open then?", start="2026-01-01T00:00:00Z",
+                              end="2026-12-31T00:00:00Z")
+        with mock.patch.object(
+            polymarket, "_request", return_value={"events": [{"markets": [market]}]}
+        ), mock.patch.object(polymarket, "_price_point", return_value=None):
+            out = polymarket.get_prediction_markets("anything", as_of_date="2026-06-01")
+        self.assertIn("none had a price observation", out)
 
 
 @pytest.mark.unit

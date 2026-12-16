@@ -35,8 +35,11 @@ def test_the_cn_preset_points_the_core_categories_at_domestic_vendors():
     assert config["data_vendors"]["core_stock_apis"] == "tencent,eastmoney,sina,yfinance"
     assert config["data_vendors"]["technical_indicators"] == "tencent,eastmoney,sina,yfinance"
     assert config["data_vendors"]["fundamental_data"] == "akshare,sec_edgar,yfinance"
-    assert config["data_vendors"]["news_data"] == "sina,akshare,yfinance"
+    assert config["data_vendors"]["news_data"] == "sina,akshare,sec_edgar,yfinance"
+    assert config["data_vendors"]["news_archive"] == "gdelt,newsapi"
     assert config["data_vendors"]["macro_data"] == "akshare,fred"
+    assert config["data_vendors"]["earnings_calendar"] == "eastmoney,baidu"
+    assert config["tool_vendors"]["get_global_news_archive"] == "gdelt,newsapi"
     assert config["global_news_queries"][0].startswith("中国")
 
 

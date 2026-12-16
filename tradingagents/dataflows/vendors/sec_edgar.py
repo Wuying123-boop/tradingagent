@@ -8,6 +8,9 @@ EDGAR 为每个事实标注了申报日期，所以日期为 ``as_of_date`` 的�
 截至当时已备案的内容，重述则按当时有效的版本计入：苹果 2008 年的总资产
 在 2010 年修正案重述为 36.2B 之前读数是 39.6B。
 
+Form 4 内部人交易同样来自申报历史：每份申报的 ``filingDate`` 就是交易公开的
+日期，所以历史运行也只读取当时已经备案的 Form 4，而不会看到之后才披露的交易。
+
 访问无需 key 或账号，只需要一个标识调用方的 User-Agent，这是 SEC 的要求，
 缺少则拒绝请求。仅限美国申报人：EDGAR 代码表中不存在的代码会落到
 下一家配置的供应商。
@@ -20,6 +23,7 @@ import logging
 import math
 import os
 import time
+import xml.etree.ElementTree as ET
 from datetime import date, datetime
 from pathlib import Path
 
@@ -34,10 +38,33 @@ logger = logging.getLogger(__name__)
 
 _TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
 _FACTS_URL = "https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json"
+_SUBMISSIONS_URL = "https://data.sec.gov/submissions/CIK{cik}.json"
+_ARCHIVE_URL = "https://www.sec.gov/Archives/edgar/data/{cik}/{accession}/{document}"
 
 # 申报历史只在有新申报时变化，所以每家公司每天拉取一次，
 # 就能服务一次运行询问的所有日期。
 _CACHE_TTL_SECONDS = 24 * 60 * 60
+
+# 一份 Form 4 可能包含多笔交易；最近的这些申报足以覆盖近期的内部人行为，
+# 也把一次工具调用限制在可控的请求数内（SEC 允许每秒 10 次请求）。
+_MAX_FORM4_FILINGS = 15
+_MAX_FORM4_ROWS = 40
+
+# Form 4 的交易代码；完整表见 https://www.sec.gov/files/forms/form-4.xml。
+_TRANSACTION_CODES = {
+    "P": "open-market purchase",
+    "S": "open-market sale",
+    "A": "grant or award",
+    "M": "option exercise",
+    "F": "tax withholding",
+    "G": "gift",
+    "C": "conversion",
+    "D": "disposition to the issuer",
+    "J": "other",
+    "U": "tender offer",
+    "X": "option exercise (in-the-money)",
+    "Z": "voting trust",
+}
 
 # 报表行条目，每个列出申报人用过的标签，最好的在前。首个匹配生效，
 # 且数值绝不跨标签相加：否则一家公司用两个标签报告营收就会被计两次。
@@ -126,6 +153,28 @@ def _cached_json(url: str, name: str) -> dict:
     path.parent.mkdir(parents=True, exist_ok=True)
     replace_file(path, lambda temp: Path(temp).write_text(json.dumps(data), encoding="utf-8"))
     return data
+
+
+def _fetch_text(url: str) -> str:
+    """读取一份 EDGAR 原始文档（Form 4 是 XML，不是 JSON）。"""
+    try:
+        response = requests.get(url, headers={"User-Agent": _user_agent()}, timeout=30)
+        response.raise_for_status()
+        return response.text
+    except requests.RequestException as exc:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        raise VendorUnavailableError(f"SEC EDGAR request failed ({status or type(exc).__name__})") from exc
+
+
+def _cached_text(url: str, name: str) -> str:
+    path = Path(get_config()["data_cache_dir"]) / "sec_edgar" / name
+    if path.exists() and time.time() - path.stat().st_mtime < _CACHE_TTL_SECONDS:
+        return path.read_text(encoding="utf-8")
+    text = _fetch_text(url)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    replace_file(path, lambda temp: Path(temp).write_text(text, encoding="utf-8"))
+    return text
+
 
 
 def cik_for(ticker: str) -> str | None:
@@ -259,3 +308,196 @@ def get_income_statement(ticker: str, freq: str = "quarterly", as_of_date: str |
 def get_cashflow(ticker: str, freq: str = "quarterly", as_of_date: str | None = None) -> str:
     """截至 ``as_of_date`` 已申报的现金流量表。"""
     return _statement("cashflow", ticker, freq, as_of_date, "Cash Flow Statement")
+
+
+def _number(text: str | None) -> float | None:
+    try:
+        return float((text or "").replace(",", "").strip())
+    except ValueError:
+        return None
+
+
+def _truthy(text: str | None) -> bool:
+    return (text or "").strip().lower() in ("true", "1", "yes")
+
+
+def _cell(text: str) -> str:
+    return (text or "").strip().replace("|", "\\|")
+
+
+def _formatted(value: float | None, decimals: int = 0) -> str:
+    if value is None:
+        return ""
+    return f"{value:,.{decimals}f}"
+
+
+def _insider_identity(root: ET.Element) -> tuple[str, str]:
+    """Form 4 的申报人姓名与职务/身份。"""
+    names: list[str] = []
+    roles: list[str] = []
+    for owner in root.findall("./reportingOwner"):
+        name = (owner.findtext("./reportingOwnerId/rptOwnerName") or "").strip()
+        if name:
+            names.append(name)
+        relationship = owner.find("./reportingOwnerRelationship")
+        if relationship is None:
+            continue
+        parts: list[str] = []
+        if _truthy(relationship.findtext("isDirector")):
+            parts.append("Director")
+        if _truthy(relationship.findtext("isOfficer")):
+            parts.append((relationship.findtext("officerTitle") or "").strip() or "Officer")
+        if _truthy(relationship.findtext("isTenPercentOwner")):
+            parts.append("10% owner")
+        if _truthy(relationship.findtext("isOther")):
+            parts.append((relationship.findtext("otherText") or "").strip() or "Other")
+        if parts:
+            roles.append(", ".join(parts))
+    return "; ".join(names), "; ".join(dict.fromkeys(roles))
+
+
+def _form4_transactions(root: ET.Element) -> list[dict]:
+    """一份 Form 4 里的非衍生与衍生交易，按 XML 中的顺序。"""
+    rows: list[dict] = []
+    for transaction in root.findall("./nonDerivativeTable/nonDerivativeTransaction"):
+        rows.append(_form4_transaction(transaction, derivative=False))
+    for transaction in root.findall("./derivativeTable/derivativeTransaction"):
+        rows.append(_form4_transaction(transaction, derivative=True))
+    return rows
+
+
+def _form4_transaction(transaction: ET.Element, *, derivative: bool) -> dict:
+    title = (transaction.findtext("./securityTitle/value") or "").strip()
+    if derivative:
+        underlying = (
+            transaction.findtext("./underlyingSecurity/underlyingSecurityTitle/value") or ""
+        ).strip()
+        title = f"{underlying or title or 'Derivative'} (derivative)"
+    return {
+        "trade_date": (transaction.findtext("./transactionDate/value") or "").strip(),
+        "security": title,
+        "code": (transaction.findtext("./transactionCoding/transactionCode") or "").strip(),
+        "shares": _number(transaction.findtext("./transactionAmounts/transactionShares/value")),
+        "price": _number(transaction.findtext("./transactionAmounts/transactionPricePerShare/value")),
+        "acquired_disposed": (
+            transaction.findtext("./transactionAmounts/transactionAcquiredDisposedCode/value") or ""
+        ).strip(),
+        "after": _number(
+            transaction.findtext("./postTransactionAmounts/sharesOwnedFollowingTransaction/value")
+        ),
+        "ownership": (
+            transaction.findtext("./ownershipNature/directOrIndirectOwnership/value") or ""
+        ).strip(),
+    }
+
+
+def _form4_markdown(ticker: str, as_of: str, rows: list[dict], filed: int, unread: int) -> str:
+    lines = [
+        f"# Insider Transactions for {ticker.upper()} (SEC Form 4)",
+        f"# Filings filed on or before {as_of}; newest first; source SEC EDGAR",
+        "",
+        "| Filed | Form | Trade date | Insider | Role | Code | Shares | Price | Value | Owned after | D/I | Security |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for row in rows:
+        value = (row["shares"] * row["price"]
+                 if row["shares"] is not None and row["price"] is not None else None)
+        lines.append("| " + " | ".join([
+            row["filed"],
+            row["form"],
+            row["trade_date"],
+            _cell(row["insider"]),
+            _cell(row["role"]),
+            row["code"],
+            _formatted(row["shares"]),
+            _formatted(row["price"], 2),
+            _formatted(value, 2),
+            _formatted(row["after"]),
+            row["ownership"],
+            _cell(row["security"]),
+        ]) + " |")
+    lines.append("")
+    lines.append(
+        f"# {len(rows)} transaction(s) from {filed - unread} readable Form 4 filing(s)"
+        + (f"; {unread} filing(s) could not be read" if unread else "")
+        + ("; output truncated" if len(rows) >= _MAX_FORM4_ROWS else "")
+    )
+    lines.append(
+        "> Codes: P open-market purchase, S open-market sale, A grant or award, "
+        "M option exercise, F tax withholding, G gift, C conversion, D disposition; "
+        "D/I = direct or indirect ownership."
+    )
+    return "\n".join(lines) + "\n"
+
+
+def get_insider_transactions(ticker: str, as_of_date: str | None = None) -> str:
+    """截至 ``as_of_date`` 已申报的 Form 4 内部人交易，按申报日截断。
+
+    与其他供应商不同，Form 4 自带 ``filingDate``：一笔交易在申报当天才公开，
+    所以历史运行只读取当时已经备案的申报，而不会看到之后才披露的交易。
+    """
+    as_of = as_of_date or datetime.now().strftime("%Y-%m-%d")
+    cik = cik_for(ticker)
+    if cik is None:
+        raise NoMarketDataError(ticker, ticker, "not a US SEC filer")
+
+    submissions = _cached_json(_SUBMISSIONS_URL.format(cik=cik), f"submissions_CIK{cik}.json")
+    recent = (submissions.get("filings") or {}).get("recent") or {}
+    filings: list[tuple[str, str, str, str]] = []
+    for form, filed, accession, document in zip(
+        recent.get("form") or [],
+        recent.get("filingDate") or [],
+        recent.get("accessionNumber") or [],
+        recent.get("primaryDocument") or [],
+        strict=False,
+    ):
+        if form not in ("4", "4/A") or filed > as_of:
+            continue
+        filings.append((form, filed, accession, document))
+        if len(filings) >= _MAX_FORM4_FILINGS:
+            break
+
+    if not filings:
+        return (
+            f"# Insider Transactions for {ticker.upper()} (SEC Form 4)\n"
+            f"# Filings filed on or before {as_of}\n\n"
+            f"No Form 4 insider filings were filed on or before {as_of}.\n"
+        )
+
+    rows: list[dict] = []
+    unread = 0
+    for form, filed, accession, document in filings:
+        # submissions 里的 primaryDocument 是 EDGAR 的 XSL 渲染版（如
+        # "xslF345X06/form4.xml"），该 URL 返回 HTML；原始 ownership XML
+        # 是同一 accession 目录下的同名文件，去掉前缀目录即可。
+        url = _ARCHIVE_URL.format(
+            cik=int(cik),
+            accession=accession.replace("-", ""),
+            document=(document or "").rsplit("/", 1)[-1],
+        )
+        try:
+            root = ET.fromstring(_cached_text(url, f"form4_{accession.replace('-', '')}.xml"))
+        except (VendorUnavailableError, ET.ParseError) as exc:
+            logger.warning("Could not read Form 4 %s for %s: %s", accession, ticker, exc)
+            unread += 1
+            continue
+        insider, role = _insider_identity(root)
+        for transaction in _form4_transactions(root):
+            rows.append({"filed": filed, "form": form, "insider": insider, "role": role,
+                         **transaction})
+            if len(rows) >= _MAX_FORM4_ROWS:
+                break
+        if len(rows) >= _MAX_FORM4_ROWS:
+            break
+
+    if not rows and unread == len(filings):
+        raise VendorUnavailableError("SEC EDGAR Form 4 documents could not be read")
+    if not rows:
+        return (
+            f"# Insider Transactions for {ticker.upper()} (SEC Form 4)\n"
+            f"# Filings filed on or before {as_of}\n\n"
+            f"Form 4 filings were found, but none reported a transaction on or before "
+            f"{as_of}.\n"
+        )
+    return _form4_markdown(ticker, as_of, rows, len(filings), unread)
+

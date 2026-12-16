@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>登录 · TradingAgents</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230f151b'/%3E%3Cpath d='M8 20l4-5 4 3 4-7 4 4' stroke='%2334d399' stroke-width='2.2' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body class="auth-body">
+<main class="auth-card">
+  <div class="auth-brand">
+    <div class="brand-mark" aria-hidden="true">
+      <svg viewBox="0 0 32 32" width="34" height="34">
+        <rect width="32" height="32" rx="9" fill="url(#authG)"/>
+        <path d="M8 21l4.2-5.4 4 3.2 3.8-7 4 3.8" fill="none" stroke="#08130d"
+              stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+        <defs>
+          <linearGradient id="authG" x1="0" y1="0" x2="32" y2="32">
+            <stop offset="0" stop-color="#52e0ae"/>
+            <stop offset="1" stop-color="#1ea97c"/>
+          </linearGradient>
+        </defs>
+      </svg>
+    </div>
+    <div>
+      <div class="brand-name">TradingAgents</div>
+      <div class="brand-sub">多智能体研究工作台</div>
+    </div>
+  </div>
+
+  <div class="auth-tabs" role="tablist">
+    <button type="button" class="auth-tab active" data-mode="login">登录</button>
+    <button type="button" class="auth-tab" data-mode="register">注册</button>
+  </div>
+
+  <form class="auth-form" id="authForm" autocomplete="on">
+    <label class="auth-field">
+      <span>用户名</span>
+      <input id="authUsername" name="username" type="text" spellcheck="false"
+             autocomplete="username" placeholder="3-32 个字符" required>
+    </label>
+    <label class="auth-field">
+      <span>密码</span>
+      <input id="authPassword" name="password" type="password"
+             autocomplete="current-password" placeholder="至少 6 个字符" required>
+    </label>
+    <p class="auth-note" id="authNote"></p>
+    <button class="auth-submit" id="authSubmit" type="submit">登录</button>
+  </form>
+
+  <p class="auth-foot">账号与用户画像保存在本机数据库，仅本机可用。</p>
+  <p class="auth-version">v{{ version }}</p>
+</main>
+
+<script>
+(() => {
+  'use strict';
+
+  let mode = 'login';
+  const form = document.getElementById('authForm');
+  const note = document.getElementById('authNote');
+  const submit = document.getElementById('authSubmit');
+  const username = document.getElementById('authUsername');
+  const password = document.getElementById('authPassword');
+
+  for (const tab of document.querySelectorAll('.auth-tab')) {
+    tab.addEventListener('click', () => {
+      mode = tab.dataset.mode;
+      for (const other of document.querySelectorAll('.auth-tab')) {
+        other.classList.toggle('active', other === tab);
+      }
+      submit.textContent = mode === 'login' ? '登录' : '注册并登录';
+      password.autocomplete = mode === 'login' ? 'current-password' : 'new-password';
+      setNote('');
+      username.focus();
+    });
+  }
+
+  function setNote(text, ok = false) {
+    note.textContent = text || '';
+    note.className = 'auth-note' + (ok ? ' ok' : text ? ' bad' : '');
+  }
+
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const name = username.value.trim();
+    const secret = password.value;
+    if (!name || !secret) {
+      setNote('请填写用户名与密码。');
+      return;
+    }
+    submit.disabled = true;
+    setNote(mode === 'login' ? '正在登录…' : '正在创建账号…', true);
+    try {
+      const response = await fetch(`/api/auth/${mode}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: name, password: secret }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok || !data.ok) {
+        setNote(data.error || `请求失败（HTTP ${response.status}）`);
+        return;
+      }
+      window.location.href = '/';
+    } catch (err) {
+      setNote('无法连接服务：' + err.message);
+    } finally {
+      submit.disabled = false;
+    }
+  });
+
+  username.focus();
+})();
+</script>
+</body>
+</html>

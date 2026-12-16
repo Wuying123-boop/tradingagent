@@ -116,7 +116,7 @@ class GraphSetup:
                 - "social": 情绪分析师
                 - "news": 新闻分析师
                 - "fundamentals": 基本面分析师
-                - "quant": 量化因子分析师（FinRL 自适应轮动信号）
+                - "quant": 量化因子分析师（内置自适应轮动信号）
             memory_node: 结算过往决策并返回本次运行 ``past_context`` 的节点。
                 它与分析师们并行运行。
         """

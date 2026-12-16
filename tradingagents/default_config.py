@@ -33,14 +33,17 @@ _ENV_OVERRIDES = {
     "TRADINGAGENTS_GOOGLE_THINKING_LEVEL":   "google_thinking_level",
     "TRADINGAGENTS_OPENAI_REASONING_EFFORT": "openai_reasoning_effort",
     "TRADINGAGENTS_ANTHROPIC_EFFORT":        "anthropic_effort",
-    # 量化因子分析师（FinRL Adaptive Rotation 集成）。带点的键
-    # 定位嵌套的 "quant_factor" 配置节。
-    "TRADINGAGENTS_QUANT_FACTOR_FINRL_PATH":          "quant_factor.finrl_project_path",
+    # 量化因子分析师（Adaptive Rotation 集成）。带点的键
+    # 定位嵌套的 "quant_factor" 配置节；引擎与默认策略 YAML 随包发布。
     "TRADINGAGENTS_QUANT_FACTOR_ROTATION_CONFIG":     "quant_factor.finrl_rotation_config",
     "TRADINGAGENTS_QUANT_FACTOR_HISTORY_YEARS":       "quant_factor.history_years",
     "TRADINGAGENTS_QUANT_FACTOR_CACHE_DIR":           "quant_factor.cache_dir",
     "TRADINGAGENTS_QUANT_FACTOR_CURVE_LOOKBACK_YEARS": "quant_factor.curve_lookback_years",
     "TRADINGAGENTS_QUANT_FACTOR_TIMEOUT_SECONDS":     "quant_factor.compute_timeout_seconds",
+    # 曲线回测引擎与成本参数（auto = 有 AKQuant 就用，失败回退内部回放）。
+    "TRADINGAGENTS_QUANT_FACTOR_BACKTEST_ENGINE":     "quant_factor.backtest_engine",
+    "TRADINGAGENTS_QUANT_FACTOR_COMMISSION_RATE":     "quant_factor.backtest_commission_rate",
+    "TRADINGAGENTS_QUANT_FACTOR_SLIPPAGE":            "quant_factor.backtest_slippage",
 }
 
 
@@ -48,14 +51,13 @@ _BOOL_TRUE = ("true", "1", "yes", "on")
 _BOOL_FALSE = ("false", "0", "no", "off")
 
 
-# 量化因子分析师的 FinRL Adaptive Rotation 集成默认值。
+# 量化因子分析师的 Adaptive Rotation 集成默认值。
 # 唯一事实来源：build_default_config 把它复制进配置 dict，
 # tradingagents.quant_factor 则用它补齐缺失的键。
 QUANT_FACTOR_DEFAULTS = {
-    # 导入轮换引擎的 FinRL-Trading 检出目录根路径。
-    "finrl_project_path": "D:/pyfile/FinRL-Trading",
-    # 轮换策略 YAML，绝对路径或相对于 finrl_project_path。
-    "finrl_rotation_config": "src/strategies/AdaptiveRotationConf_v1.2.1.yaml",
+    # 轮换策略 YAML：空 = 使用随包的 rotation_config.yaml；
+    # 也可填自定义文件的绝对路径（或相对当前工作目录的路径）。
+    "finrl_rotation_config": "",
     # 喂给引擎的日线历史年数（重采样为周线）。
     "history_years": 3,
     # 改写后配置、引擎输出与曲线缓存的存放位置。
@@ -65,6 +67,15 @@ QUANT_FACTOR_DEFAULTS = {
     "curve_lookback_years": 3,
     # 单次引擎运行的硬上限；0 表示禁用超时。
     "compute_timeout_seconds": 120,
+    # 曲线回测引擎：auto（有 AKQuant 就用，失败回退）/ akquant / internal。
+    "backtest_engine": "auto",
+    "backtest_initial_cash": 1_000_000.0,
+    "backtest_commission_rate": 0.0,
+    # 百分比滑点：0.0001 = 1bp。
+    "backtest_slippage": 0.0,
+    "backtest_rebalance_tolerance": 0.0,
+    "backtest_timezone": "America/New_York",
+    "backtest_days_per_year": 52.0,
 }
 
 
@@ -92,9 +103,12 @@ STOCK_DATA_VENDORS = {
     "core_stock_apis": "tencent,eastmoney,yfinance",     # 可选：tencent、eastmoney、yfinance、alpha_vantage
     "technical_indicators": "tencent,eastmoney,yfinance",  # 可选：tencent、eastmoney、yfinance、alpha_vantage
     "fundamental_data": "akshare,sec_edgar,yfinance",    # 可选：akshare、sec_edgar、yfinance、alpha_vantage
-    "news_data": "sina,akshare,yfinance",                # 可选：sina、akshare、eastmoney、yfinance、alpha_vantage
+    "news_data": "sina,akshare,sec_edgar,yfinance",      # 可选：sina、akshare、eastmoney、yfinance、alpha_vantage、sec_edgar（美股内部人）
+    "news_archive": "gdelt,newsapi",                     # 历史全球新闻归档：GDELT（免密钥）、NewsAPI（NEWSAPI_API_KEY）
     "macro_data": "akshare,fred",                        # 可选：akshare（中国）、fred（美国，需要 FRED_API_KEY）
     "prediction_markets": "polymarket",                  # 可选：polymarket（免密钥）
+    "fund_flows": "akshare",                             # 可选：南向/北向资金（akshare）
+    "earnings_calendar": "eastmoney,baidu",             # 可选：财报日历（A 股走东财，港股/美股走百度）
 }
 
 
@@ -243,6 +257,8 @@ def build_default_config() -> dict:
             # news_data 链里的供应商只服务 ticker 新闻，因此本工具
             # 否则只能碰到被限流的 Yahoo 源。
             "get_global_news": "eastmoney,yfinance",
+            # 历史日期改走归档源；GDELT 免密钥，NewsAPI 需要 NEWSAPI_API_KEY。
+            "get_global_news_archive": "gdelt,newsapi",
         },
         # 反思层 alpha 计算的基准。
         # ``benchmark_ticker``（设置后）对所有 ticker 覆盖后缀映射；
@@ -277,7 +293,7 @@ def build_default_config() -> dict:
             ".SA":  "^BVSP",       # 巴西 B3（Ibovespa）
             "":     "SPY",         # 无后缀美股的默认值
         },
-        # 量化因子分析师：FinRL Adaptive Rotation 策略信号。
+        # 量化因子分析师：内置自适应轮动（Adaptive Rotation）策略信号。
         "quant_factor": dict(QUANT_FACTOR_DEFAULTS),
 
     })

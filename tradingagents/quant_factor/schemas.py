@@ -1,7 +1,7 @@
 """量化因子分析师确定性输入的结构化结果。
 
-量化因子流水线在 LLM 之外计算数字：FinRL Adaptive Rotation 引擎产出
-目标权重、分组排名与市场状态，简化的每周回放产出策略曲线统计。
+量化因子流水线在 LLM 之外计算数字：内置自适应轮动（Adaptive Rotation）
+引擎产出目标权重、分组排名与市场状态，简化的每周回放产出策略曲线统计。
 这些模型承载这些数字，``render_factor_report`` 则把它们变成分析师模型
 被允许阅读的确定性 markdown 块——它可以解读这些数字，但绝不能自己编造。
 """
@@ -35,7 +35,7 @@ class QuantFactorResult(BaseModel):
 
 
 class CurveStats(BaseModel):
-    """策略简化每周回放曲线的汇总统计。"""
+    """策略周度回放/回测曲线的汇总统计。"""
 
     as_of_date: str
     window_start: str
@@ -46,6 +46,12 @@ class CurveStats(BaseModel):
     sharpe_annualized: float | None = None
     max_drawdown: float | None = None
     current_drawdown: float | None = None
+    # 引擎与执行信息：旧缓存没有这些字段时按内部回放处理。
+    engine: str = "internal"
+    total_return: float | None = None
+    annualized_return: float | None = None
+    trades: int | None = None
+    rejected_orders: int | None = None
 
 
 def _pct(value: float | None, digits: int = 1) -> str:
@@ -119,16 +125,24 @@ def render_factor_report(
     ])
 
     lines.append("")
-    lines.append("### Strategy curve (simplified weekly replay)")
+    lines.append("### Strategy curve (weekly)")
     if curve_stats is None:
-        lines.append("- unavailable: the simplified replay could not be computed this run")
+        lines.append("- unavailable: the weekly curve could not be computed this run")
     else:
+        details = [curve_stats.engine or "internal"]
+        if curve_stats.trades is not None:
+            details.append(f"{curve_stats.trades} trades")
+        if curve_stats.rejected_orders:
+            details.append(f"{curve_stats.rejected_orders} rejected orders")
         lines.extend([
+            f"- Engine: {' · '.join(details)}",
             f"- Window: {curve_stats.window_start} → {curve_stats.as_of_date} "
             f"({curve_stats.weeks} weekly periods)",
             "",
             "| Metric | Value |",
             "| --- | --- |",
+            f"| Total return | {_pct(curve_stats.total_return)} |",
+            f"| Annualized return | {_pct(curve_stats.annualized_return)} |",
             f"| Return, last 4 weeks | {_pct(curve_stats.ret_4w)} |",
             f"| Return, last 12 weeks | {_pct(curve_stats.ret_12w)} |",
             f"| Return, last 26 weeks | {_pct(curve_stats.ret_26w)} |",
@@ -137,15 +151,26 @@ def render_factor_report(
             f"| Current drawdown | {_pct(curve_stats.current_drawdown)} |",
         ])
 
+    if curve_stats is not None and (curve_stats.engine or "").startswith("akquant"):
+        curve_note = (
+            "- Curve statistics come from an AKQuant event-driven backtest on weekly "
+            "bars with the configured commission and slippage; target weights are the "
+            "Adaptive Rotation engine's weekly weights."
+        )
+    else:
+        curve_note = (
+            "- Curve statistics come from a simplified replay: weekly rebalancing, each "
+            "week's engine run starts flat (no position or stop-loss state carried over), "
+            "cash earns 0%, and transaction costs are ignored. It indicates the factor's "
+            "recent behaviour, not a tradable track record."
+        )
+
     lines.extend([
         "",
         "### Data provenance and caveats",
         "- Prices: daily closes from the TradingAgents data layer (yfinance vendor), "
         f"truncated at {trade_date} so no future data leaks in, then aggregated to "
         "weekly bars labelled by the week's last trading day.",
-        "- Curve statistics come from a simplified replay: weekly rebalancing, each "
-        "week's engine run starts flat (no position or stop-loss state carried over), "
-        "cash earns 0%, and transaction costs are ignored. It indicates the factor's "
-        "recent behaviour, not a tradable track record.",
+        curve_note,
     ])
     return "\n".join(lines)

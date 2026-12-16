@@ -14,8 +14,10 @@ import pandas as pd
 import pytest
 
 import tradingagents.dataflows.vendors.akshare.common as ak_common
+import tradingagents.dataflows.vendors.akshare.flows as ak_flows
 import tradingagents.dataflows.vendors.akshare.fundamentals as ak_fund
 import tradingagents.dataflows.vendors.akshare.macro as ak_macro
+import tradingagents.dataflows.vendors.akshare.sentiment as ak_sentiment
 from tradingagents.dataflows.errors import VendorNotConfiguredError
 from tradingagents.dataflows.router import VENDOR_METHODS
 
@@ -63,10 +65,111 @@ def test_a_historical_statement_without_announcement_dates_is_withheld(monkeypat
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("ticker", ["0700.HK", "AAPL", "^GSPC"])
-def test_non_a_share_tickers_defer_to_the_next_vendor(ticker):
+def test_a_share_attention_filters_by_analysis_date(monkeypatch):
+    focus = pd.DataFrame({
+        "交易日": ["2024-07-31", "2024-08-30"],
+        "用户关注指数": [80.0, 90.0],
+    })
+    institutional = pd.DataFrame({
+        "交易日": ["2024-07-31", "2024-08-30"],
+        "机构参与度": [50.0, 60.0],
+    })
+    fake = _FakeAK(
+        stock_comment_detail_scrd_focus_em=lambda symbol: focus,
+        stock_comment_detail_zlkp_jgcyd_em=lambda symbol: institutional,
+    )
+    monkeypatch.setattr(ak_sentiment, "import_akshare", lambda: fake)
+
+    out = ak_sentiment.get_attention_block("600519.SS", "2024-08-01")
+    assert "2024-07-31" in out
+    assert "2024-08-30" not in out
+    assert "用户关注指数" in out
+    assert "机构参与度" in out
+
+
+@pytest.mark.unit
+def test_hk_popularity_rank_is_live_only(monkeypatch):
+    rank = pd.DataFrame({
+        "item": ["rank", "marketAllCount", "rankChange", "calcTime"],
+        "value": [1, 2811, 0, "2026-12-10 10:42:00"],
+    })
+    fake = _FakeAK(stock_hk_hot_rank_latest_em=lambda symbol: rank)
+    monkeypatch.setattr(ak_sentiment, "import_akshare", lambda: fake)
+
+    live = ak_sentiment.get_attention_block(
+        "0700.HK", datetime.date.today().isoformat()
+    )
+    assert "#1 of 2811" in live
+
+    historical = ak_sentiment.get_attention_block("0700.HK", "2024-01-01")
+    assert historical == ""
+
+
+@pytest.mark.unit
+def test_non_cn_tickers_have_no_eastmoney_attention():
+    assert ak_sentiment.get_attention_block("AAPL", "2026-12-10") == ""
+
+
+@pytest.mark.unit
+def test_fund_flows_filter_by_analysis_date(monkeypatch):
+    frame = pd.DataFrame({
+        "日期": ["2026-11-28", "2026-12-01", "2026-12-10"],
+        "当日成交净买额": [1.0, 2.0, 3.0],
+        "买入成交额": [10.0, 20.0, 30.0],
+        "卖出成交额": [9.0, 18.0, 27.0],
+        "历史累计净买额": [100.0, 102.0, 105.0],
+        "持股市值": [1000.0, 1010.0, 1020.0],
+    })
+    fake = _FakeAK(stock_hsgt_hist_em=lambda symbol: frame)
+    monkeypatch.setattr(ak_flows, "import_akshare", lambda: fake)
+
+    out = ak_flows.get_fund_flows("southbound", "2026-12-01")
+    assert "南向资金" in out
+    assert "2026-12-01" in out
+    assert "2026-12-10" not in out
+    assert "Net buy" in out
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("ticker", ["AAPL", "^GSPC"])
+def test_non_a_share_and_non_hk_tickers_defer_to_the_next_vendor(ticker):
     with pytest.raises(VendorNotConfiguredError):
         ak_fund.get_balance_sheet(ticker, "quarterly", "2024-08-01")
+
+
+@pytest.mark.unit
+def test_hk_statements_apply_a_conservative_publication_lag(monkeypatch):
+    frame = pd.DataFrame({
+        "报告期": ["2025-12-31", "2024-12-31"],
+        "项目名称": ["资产总计", "资产总计"],
+        "金额": [100.0, 90.0],
+    })
+    fake = _FakeAK(stock_financial_hk_report_em=lambda **kwargs: frame)
+    monkeypatch.setattr(ak_fund, "import_akshare", lambda: fake)
+
+    live = ak_fund.get_balance_sheet("0700.HK", "annual", "2026-12-10")
+    assert "2025-12-31" in live
+    assert "Total Assets" in live
+
+    historical = ak_fund.get_balance_sheet("0700.HK", "annual", "2025-06-01")
+    # 2025 年报在 2025-06-01 时尚未披露（报告期 + 120 天），只保留 2024 年报。
+    assert "2025-12-31" not in historical
+    assert "2024-12-31" in historical
+
+
+@pytest.mark.unit
+def test_hk_overview_uses_the_hk_profile_and_indicators(monkeypatch):
+    profile = pd.DataFrame([{"公司名称": "腾讯控股有限公司", "所属行业": "软件服务"}])
+    indicators = pd.DataFrame({"指标": ["营业额"], "2025": ["7436亿"]})
+    fake = _FakeAK(
+        stock_hk_company_profile_em=lambda symbol: profile,
+        stock_hk_financial_indicator_em=lambda symbol: indicators,
+    )
+    monkeypatch.setattr(ak_fund, "import_akshare", lambda: fake)
+
+    out = ak_fund.get_fundamentals("0700.HK", datetime.date.today().isoformat())
+    assert "腾讯控股" in out
+    assert "Latest financial indicators" in out
 
 
 @pytest.mark.unit

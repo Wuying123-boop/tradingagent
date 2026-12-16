@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TradingAgents · 多智能体研究工作台</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230f151b'/%3E%3Cpath d='M8 20l4-5 4 3 4-7 4 4' stroke='%2334d399' stroke-width='2.2' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<div class="app" id="app">
+
+  <aside class="sidebar" id="sidebar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 32 32" width="30" height="30">
+          <rect width="32" height="32" rx="9" fill="url(#g)"/>
+          <path d="M8 21l4.2-5.4 4 3.2 3.8-7 4 3.8" fill="none" stroke="#08130d"
+                stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+          <defs>
+            <linearGradient id="g" x1="0" y1="0" x2="32" y2="32">
+              <stop offset="0" stop-color="#52e0ae"/>
+              <stop offset="1" stop-color="#1ea97c"/>
+            </linearGradient>
+          </defs>
+        </svg>
+      </div>
+      <div class="brand-text">
+        <div class="brand-name">TradingAgents</div>
+        <div class="brand-sub">多智能体研究工作台</div>
+      </div>
+    </div>
+
+    <div class="history-actions">
+      <button class="new-chat-btn" id="newChatBtn">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor"
+             stroke-width="2" stroke-linecap="round">
+          <path d="M12 5v14M5 12h14"/>
+        </svg>
+        <span>新对话</span>
+      </button>
+    </div>
+
+    <div class="history-head">历史对话</div>
+    <div class="history-list" id="historyList"></div>
+
+    <div class="sidebar-user" id="userBar" title="编辑用户画像">
+      <span class="user-avatar" id="userAvatar">?</span>
+      <span class="user-meta">
+        <span class="user-name" id="userName">…</span>
+        <span class="user-hint" id="userHint"></span>
+      </span>
+      <button class="user-logout" id="logoutBtn" type="button" title="退出登录">退出</button>
+    </div>
+
+    <div class="sidebar-foot">
+      <span>v{{ version }}</span>
+      <span>仅供研究，不构成投资建议</span>
+    </div>
+  </aside>
+
+  <div class="sidebar-mask" id="sidebarMask"></div>
+
+  <main class="chat">
+    <header class="chat-head">
+      <button class="icon-btn menu-btn" id="menuBtn" aria-label="历史对话">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor"
+             stroke-width="1.8" stroke-linecap="round">
+          <path d="M4 7h10M4 12h16M4 17h7"/>
+        </svg>
+      </button>
+      <div class="chat-title">
+        <span class="live-dot" id="liveDot"></span>
+        <span class="chat-title-text">研究对话</span>
+        <span class="chat-sub" id="chatStatus">就绪</span>
+      </div>
+      <div class="chat-tools">
+        <button class="trace-toggle" id="traceToggle" hidden>轨迹</button>
+        <button class="stop-run-btn" id="stopRunBtn" hidden>停止</button>
+        <button class="gear-btn" id="settingsBtn" aria-label="设置" title="设置">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor"
+               stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3.2"/>
+            <path d="M19.4 13.5a7.6 7.6 0 0 0 0-3l1.8-1.4-1.9-3.3-2.1.9a7.6 7.6 0 0 0-2.6-1.5L14.2 3h-3.8l-.4 2.2a7.6 7.6 0 0 0-2.6 1.5l-2.1-.9-1.9 3.3 1.8 1.4a7.6 7.6 0 0 0 0 3l-1.8 1.4 1.9 3.3 2.1-.9a7.6 7.6 0 0 0 2.6 1.5l.4 2.2h3.8l.4-2.2a7.6 7.6 0 0 0 2.6-1.5l2.1.9 1.9-3.3z"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <div class="messages" id="messages" aria-live="polite"></div>
+    <div class="trace-view" id="traceView" hidden></div>
+
+    <footer class="composer">
+      <div class="composer-fade"></div>
+      <div class="composer-inner">
+        <div class="composer-box">
+          <textarea id="messageInput" rows="1"
+                    placeholder="输入标的开始分析，例如：分析 NVDA"></textarea>
+          <button class="send-btn" id="sendBtn" aria-label="发送">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor"
+                 stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 19V5M5.5 11.5L12 5l6.5 6.5"/>
+            </svg>
+          </button>
+        </div>
+        <div class="composer-hint">
+          <span>Enter 发送 · Shift + Enter 换行</span>
+          <span>一次分析通常需要几分钟</span>
+        </div>
+      </div>
+    </footer>
+  </main>
+
+  <div class="settings-mask" id="settingsMask"></div>
+
+  <aside class="settings-drawer" id="settingsDrawer" aria-label="设置">
+    <div class="settings-head">
+      <span>设置</span>
+      <button class="settings-close" id="settingsClose" aria-label="收起设置">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor"
+             stroke-width="2" stroke-linecap="round">
+          <path d="M6 6l12 12M18 6L6 18"/>
+        </svg>
+      </button>
+    </div>
+
+    <div class="settings-scroll">
+      <section class="panel">
+        <div class="panel-head">
+          <span>用户画像</span>
+          <span class="panel-hint" id="profileHint">保存在本机数据库</span>
+        </div>
+        <label class="field">
+          <span class="field-label">昵称</span>
+          <input id="profileName" type="text" spellcheck="false" autocomplete="off"
+                 placeholder="怎么称呼你">
+        </label>
+        <label class="field">
+          <span class="field-label">风险偏好</span>
+          <select id="profileRisk">
+            <option value="">未设置</option>
+            <option value="conservative">稳健</option>
+            <option value="balanced">均衡</option>
+            <option value="aggressive">进取</option>
+          </select>
+        </label>
+        <label class="field">
+          <span class="field-label">投资周期</span>
+          <select id="profileHorizon">
+            <option value="">未设置</option>
+            <option value="short">短期（数日）</option>
+            <option value="medium">中期（数月）</option>
+            <option value="long">长期（一年以上）</option>
+          </select>
+        </label>
+        <label class="field">
+          <span class="field-label">关注方向 <em>可选</em></span>
+          <input id="profileFocus" type="text" spellcheck="false" autocomplete="off"
+                 placeholder="例如：美股科技、港股互联网">
+        </label>
+        <div class="model-test">
+          <button class="test-btn" id="profileSaveBtn" type="button">保存画像</button>
+          <p class="test-note" id="profileNote"></p>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <span>信息因子</span>
+          <span class="panel-hint">Agent 收集的数据维度</span>
+        </div>
+        <div class="factor-list" id="factorList"></div>
+        <p class="panel-note">因子越多越全面，耗时与消耗也越高。</p>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head"><span>数据来源</span></div>
+        <label class="field">
+          <span class="field-label">数据源预设</span>
+          <select id="presetSelect"></select>
+        </label>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head"><span>运行参数</span></div>
+        <label class="field">
+          <span class="field-label">分析日期</span>
+          <input type="date" id="dateInput">
+        </label>
+        <div class="field">
+          <span class="field-label">研究深度</span>
+          <div class="segmented" id="depthSegment"></div>
+        </div>
+        <label class="field">
+          <span class="field-label">输出语言</span>
+          <select id="languageSelect"></select>
+        </label>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <span>模型服务</span>
+          <span class="panel-hint" id="modelSummary">…</span>
+        </div>
+        <label class="field">
+          <span class="field-label">服务商</span>
+          <select id="providerSelect"></select>
+        </label>
+        <div class="key-line" id="keyLine"></div>
+        <form class="key-form" id="keyForm" hidden>
+          <input id="keyInput" type="password" spellcheck="false" autocomplete="off"
+                 placeholder="粘贴该服务商的 API Key">
+          <button type="submit">保存</button>
+        </form>
+        <p class="key-note" id="keyNote"></p>
+        <label class="field">
+          <span class="field-label">快速模型</span>
+          <input id="quickModel" type="text" spellcheck="false" autocomplete="off">
+        </label>
+        <label class="field">
+          <span class="field-label">深度模型</span>
+          <input id="deepModel" type="text" spellcheck="false" autocomplete="off">
+        </label>
+        <label class="field">
+          <span class="field-label">接口地址 <em>可选</em></span>
+          <input id="backendUrl" type="text" spellcheck="false" autocomplete="off"
+                 placeholder="默认使用服务商地址">
+        </label>
+        <div class="model-test">
+          <button class="test-btn" id="testModelBtn" type="button">测试连接</button>
+          <p class="test-note" id="testModelNote"></p>
+        </div>
+      </section>
+
+      <p class="settings-foot">设置会自动保存在本机。</p>
+    </div>
+  </aside>
+</div>
+
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

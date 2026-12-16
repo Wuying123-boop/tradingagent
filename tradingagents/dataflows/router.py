@@ -9,6 +9,7 @@ from tradingagents.dataflows.errors import (
 from tradingagents.dataflows.vendors.akshare import (
     get_balance_sheet as get_akshare_balance_sheet,
     get_cashflow as get_akshare_cashflow,
+    get_fund_flows as get_akshare_fund_flows,
     get_fundamentals as get_akshare_fundamentals,
     get_income_statement as get_akshare_income_statement,
     get_macro_indicators as get_akshare_macro_indicators,
@@ -25,12 +26,22 @@ from tradingagents.dataflows.vendors.alpha_vantage import (
     get_news as get_alpha_vantage_news,
     get_stock as get_alpha_vantage_stock,
 )
+from tradingagents.dataflows.vendors.baidu import (
+    get_earnings_calendar as get_baidu_earnings_calendar,
+)
 from tradingagents.dataflows.vendors.eastmoney import (
+    get_earnings_calendar as get_eastmoney_earnings_calendar,
     get_global_news as get_eastmoney_global_news,
     get_indicators as get_eastmoney_indicator,
     get_stock_data as get_eastmoney_stock,
 )
 from tradingagents.dataflows.vendors.fred import get_macro_data as get_fred_macro_data
+from tradingagents.dataflows.vendors.gdelt import (
+    get_global_news_archive as get_gdelt_global_news_archive,
+)
+from tradingagents.dataflows.vendors.newsapi import (
+    get_global_news_archive as get_newsapi_global_news_archive,
+)
 from tradingagents.dataflows.vendors.polymarket import (
     get_prediction_markets as get_polymarket_prediction_markets,
 )
@@ -38,6 +49,7 @@ from tradingagents.dataflows.vendors.sec_edgar import (
     get_balance_sheet as get_sec_edgar_balance_sheet,
     get_cashflow as get_sec_edgar_cashflow,
     get_income_statement as get_sec_edgar_income_statement,
+    get_insider_transactions as get_sec_edgar_insider_transactions,
 )
 from tradingagents.dataflows.vendors.sina import (
     get_indicators as get_sina_indicator,
@@ -94,6 +106,12 @@ TOOLS_CATEGORIES = {
             "get_insider_transactions",
         ]
     },
+    "news_archive": {
+        "description": "历史全球新闻归档（GDELT / NewsAPI）",
+        "tools": [
+            "get_global_news_archive",
+        ]
+    },
     "macro_data": {
         "description": "宏观经济指标（利率、通胀、就业、增长）",
         "tools": [
@@ -105,6 +123,18 @@ TOOLS_CATEGORIES = {
         "tools": [
             "get_prediction_markets",
         ]
+    },
+    "fund_flows": {
+        "description": "南向/北向资金流",
+        "tools": [
+            "get_fund_flows",
+        ]
+    },
+    "earnings_calendar": {
+        "description": "财报日历（预约披露与已披露日期）",
+        "tools": [
+            "get_earnings_calendar",
+        ]
     }
 }
 
@@ -113,7 +143,9 @@ TOOLS_CATEGORIES = {
 # （LLM 给错的指标、缺失的 key、网络抖动，都不该因为这类装饰性数据而
 # 让一次分析崩掉）。核心类别（行情、基本面、新闻）仍然抛出，
 # 让坏掉的主源足够大声。
-OPTIONAL_CATEGORIES = {"macro_data", "prediction_markets"}
+OPTIONAL_CATEGORIES = {
+    "macro_data", "prediction_markets", "fund_flows", "earnings_calendar", "news_archive",
+}
 
 # 方法到各供应商具体实现的映射
 VENDOR_METHODS = {
@@ -169,8 +201,13 @@ VENDOR_METHODS = {
         "alpha_vantage": get_alpha_vantage_global_news,
         "eastmoney": get_eastmoney_global_news,
     },
+    "get_global_news_archive": {
+        "gdelt": get_gdelt_global_news_archive,
+        "newsapi": get_newsapi_global_news_archive,
+    },
     "get_insider_transactions": {
         "alpha_vantage": get_alpha_vantage_insider_transactions,
+        "sec_edgar": get_sec_edgar_insider_transactions,
         "yfinance": get_yfinance_insider_transactions,
     },
     # macro_data：宏观
@@ -181,6 +218,15 @@ VENDOR_METHODS = {
     # prediction_markets：预测市场
     "get_prediction_markets": {
         "polymarket": get_polymarket_prediction_markets,
+    },
+    # fund_flows：南向/北向资金
+    "get_fund_flows": {
+        "akshare": get_akshare_fund_flows,
+    },
+    # earnings_calendar：财报日历（A 股走东财预约披露，港股/美股走百度）
+    "get_earnings_calendar": {
+        "eastmoney": get_eastmoney_earnings_calendar,
+        "baidu": get_baidu_earnings_calendar,
     },
 }
 

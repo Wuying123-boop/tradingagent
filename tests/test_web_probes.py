@@ -178,9 +178,14 @@ def client(tmp_path):
         env_path=tmp_path / ".env",
         conversation_dir=tmp_path / "conversations",
         trace_dir=tmp_path / "traces",
+        db_path=tmp_path / "tradingagents.db",
     )
     app.testing = True
     with app.test_client() as test_client:
+        test_client.post(
+            "/api/auth/register",
+            json={"username": "tester", "password": "secret123"},
+        )
         yield test_client
 
 

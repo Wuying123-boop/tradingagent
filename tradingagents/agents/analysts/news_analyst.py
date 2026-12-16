@@ -3,20 +3,24 @@ from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from tradingagents.agents.analysts.turn import take_turn
 from tradingagents.agents.context import get_instrument_context_from_state, get_language_instruction
 from tradingagents.agents.tools import (
+    get_earnings_calendar,
+    get_fund_flows,
     get_global_news,
     get_macro_indicators,
     get_news,
     get_prediction_markets,
 )
 
-# 【可用工具】新闻分析师的四类数据源：
-# 个股新闻、全球宏观新闻、FRED 宏观指标、Polymarket 预测市场概率。
-# 本分析师可用的工具；其工具节点也用同一元组构建。
+# 【可用工具】新闻分析师的六类数据源：
+# 个股新闻、全球宏观新闻、FRED 宏观指标、Polymarket 预测市场概率、南北向资金、
+# 财报日历。本分析师可用的工具；其工具节点也用同一元组构建。
 TOOLS = (
     get_news,
     get_global_news,
     get_macro_indicators,
     get_prediction_markets,
+    get_fund_flows,
+    get_earnings_calendar,
 )
 
 
@@ -31,7 +35,7 @@ def create_news_analyst(llm):
         # 与预测市场概率，要求结论有具体数据支撑，并以 Markdown 表格收尾。
         # 注意：crypto 资产会把提示中的「公司」改为「资产」。
         system_message = (
-            f"你是一名新闻研究员，负责分析最近一周的新闻与趋势。请写一份全面的报告，描述当前与交易和宏观经济相关的世界局势。请使用可用工具：get_news(start_date, end_date) 获取正在分析的{asset_label}相关新闻，get_global_news(curr_date, look_back_days, limit) 获取更广泛的宏观经济新闻，get_macro_indicators(indicator, curr_date, look_back_days) 用 FRED 的真实数据（如 'cpi'、'core_pce'、'unemployment'、'fed_funds_rate'、'10y_treasury'、'yield_curve'）支撑宏观论述，get_prediction_markets(topic, limit) 获取前瞻事件当前的市场隐含概率（如 'Fed rate cut'、'recession 2026'、地缘政治或行业事件）。请提供具体、可执行的洞察与支撑证据，帮助交易员做出知情决策。"
+            f"你是一名新闻研究员，负责分析最近一周的新闻与趋势。请写一份全面的报告，描述当前与交易和宏观经济相关的世界局势。请使用可用工具：get_news(start_date, end_date) 获取正在分析的{asset_label}相关新闻，get_global_news(curr_date, look_back_days, limit) 获取更广泛的宏观经济新闻，get_macro_indicators(indicator, curr_date, look_back_days) 用 FRED 的真实数据（如 'cpi'、'core_pce'、'unemployment'、'fed_funds_rate'、'10y_treasury'、'yield_curve'）支撑宏观论述，get_prediction_markets(topic, limit) 获取前瞻事件当前的市场隐含概率（如 'Fed rate cut'、'recession 2026'、地缘政治或行业事件），get_fund_flows(direction, curr_date, look_back_days) 获取南向/北向资金流（direction='southbound' 或 'northbound'；分析港股时南向资金尤其相关），get_earnings_calendar(curr_date, look_back_days, look_ahead_days) 获取标的的财报日历（近期已公布与即将公布的财报日期，用于识别财报事件风险）。请提供具体、可执行的洞察与支撑证据，帮助交易员做出知情决策。"
             # 追加：报告末尾用 Markdown 表格整理关键结论
             + """ 请在报告末尾附上一张 Markdown 表格，整理报告中的关键要点，做到有序易读。"""
             # 追加：按 output_language 配置决定报告语言

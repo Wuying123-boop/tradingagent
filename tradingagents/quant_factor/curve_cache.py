@@ -1,11 +1,14 @@
-"""供量化因子分析师使用的简化策略曲线统计。
+"""量化因子分析师使用的策略曲线统计。
 
-对 Adaptive Rotation 策略在最近窗口上做每周调仓的回放：每周都全新运行
-引擎（周与周之间不携带仓位或止损状态），得到的权重套用到下一周的收益上，
-现金收益为 0%。结果以 JSON 缓存，在其计算所用交易日所属的
-自然周内有效。
+对 Adaptive Rotation 策略在最近窗口上做每周调仓的回放/回测：每周用内置
+引擎算出目标权重，再交给所选引擎计算组合曲线。
 
-任何失败都降级为 ``None``——曲线只是辅助证据，绝不值得为其阻断一次分析。
+- ``internal``：原有口径，按周收益加权，现金 0%、无成本；
+- ``akquant``：安装了 AKQuant 时启用，用同一套权重做事件驱动回测，
+  支持佣金、滑点、成交限制与拒单；失败会自动降级回内部回放。
+
+结果以 JSON 缓存，在其计算所用交易日所属的自然周内有效；缓存指纹包含
+引擎与成本参数，切换引擎不会复用旧结果。
 """
 
 from __future__ import annotations
@@ -13,13 +16,20 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import math
 from pathlib import Path
 
 import pandas as pd
 
+from .backtest import (
+    ENGINE_AKQUANT,
+    akquant_curve_stats,
+    internal_curve_stats,
+    resolve_backtest_engine,
+    restrict_schedule,
+)
 from .engine_adapter import (
     align_weekly,
+    fetch_weekly_ohlcv,
     fetch_weekly_price_data,
     import_engine_class,
     isolated_config_path,
@@ -28,6 +38,7 @@ from .engine_adapter import (
     resolve_cache_dir,
     resolve_quant_factor_config,
     rotation_universe,
+    tradeable_symbols,
 )
 from .schemas import CurveStats
 
@@ -37,11 +48,18 @@ _CACHE_FILE = "curve_stats.json"
 
 
 def _cache_fingerprint(rotation_yaml: dict, cfg: dict) -> str:
-    """标识一条缓存条目所属的策略配置 + 回放设置。"""
+    """标识一条缓存条目所属的策略配置 + 回放设置 + 回测引擎。"""
     payload = {
         "rotation": rotation_yaml,
         "curve_lookback_years": cfg["curve_lookback_years"],
         "history_years": cfg["history_years"],
+        "backtest_engine": cfg.get("backtest_engine"),
+        "resolved_backtest_engine": resolve_backtest_engine(cfg),
+        "backtest_initial_cash": cfg.get("backtest_initial_cash"),
+        "backtest_commission_rate": cfg.get("backtest_commission_rate"),
+        "backtest_slippage": cfg.get("backtest_slippage"),
+        "backtest_timezone": cfg.get("backtest_timezone"),
+        "backtest_days_per_year": cfg.get("backtest_days_per_year"),
     }
     return hashlib.sha256(
         json.dumps(payload, sort_keys=True, default=str).encode()
@@ -83,70 +101,39 @@ def _write_cache(cache_path: Path, trade_date: str, fingerprint: str, stats: Cur
         logger.warning("could not write quant factor curve cache: %s", exc)
 
 
-def _portfolio_returns(
+def _weight_schedule(
     engine_cls,
     config_path: Path,
     weekly: dict[str, pd.Series],
     rebalance_dates: pd.DatetimeIndex,
-) -> list[float]:
-    """每周组合收益：每周新建引擎，权重持有一周。"""
-    returns: list[float] = []
-    for start, end in zip(rebalance_dates[:-1], rebalance_dates[1:], strict=True):
+) -> dict[pd.Timestamp, dict[str, float]]:
+    """每个调仓周的目标权重：每周新建引擎，避免仓位/止损状态跨周延续。"""
+    schedule: dict[pd.Timestamp, dict[str, float]] = {}
+    for start in rebalance_dates:
         engine = engine_cls(config_path=str(config_path))
-        weights, _audit = engine.run(price_data=weekly, as_of_date=start, mode="backtest")
-        period_return = 0.0
-        for symbol, weight in weights.weights.items():
-            series = weekly.get(symbol)
-            if series is None or weight == 0:
-                continue
-            p0, p1 = series.get(start), series.get(end)
-            if p0 is None or p1 is None or pd.isna(p0) or pd.isna(p1) or p0 == 0:
-                continue
-            symbol_return = weight * (float(p1) / float(p0) - 1.0)
-            if math.isfinite(symbol_return):
-                period_return += symbol_return
-        returns.append(period_return)
-    return returns
-
-
-def _summarize(returns: list[float], trade_date: str, window_start: pd.Timestamp) -> CurveStats | None:
-    if len(returns) < 8:
-        return None
-    nav = pd.Series(returns, dtype=float).add(1.0).cumprod()
-
-    def trailing(weeks: int) -> float | None:
-        if len(returns) < weeks:
-            return None
-        return float(pd.Series(returns[-weeks:]).add(1.0).prod() - 1.0)
-
-    series = pd.Series(returns, dtype=float)
-    std = series.std(ddof=1)
-    sharpe = None
-    if std and not pd.isna(std) and std > 0:
-        sharpe = float(series.mean() / std * math.sqrt(52))
-
-    running_max = nav.cummax()
-    drawdowns = nav / running_max - 1.0
-    return CurveStats(
-        as_of_date=str(trade_date),
-        window_start=window_start.strftime("%Y-%m-%d"),
-        weeks=len(returns),
-        ret_4w=trailing(4),
-        ret_12w=trailing(12),
-        ret_26w=trailing(26),
-        sharpe_annualized=sharpe,
-        max_drawdown=float(drawdowns.min()),
-        current_drawdown=float(drawdowns.iloc[-1]),
-    )
+        weights, _audit = engine.run(
+            price_data=weekly,
+            as_of_date=pd.Timestamp(start).strftime("%Y-%m-%d"),
+            mode="backtest",
+        )
+        schedule[pd.Timestamp(start)] = {
+            symbol: float(weight)
+            for symbol, weight in weights.weights.items()
+            if float(weight) > 1e-9
+        }
+    return schedule
 
 
 def _compute_curve_stats(trade_date: str, cfg: dict, cache_dir: Path) -> CurveStats | None:
     rotation_yaml = load_rotation_yaml(cfg)
     symbols, _mapping = rotation_universe(rotation_yaml)
     lookback_years = int(cfg["curve_lookback_years"])
+    history_years = max(lookback_years, int(cfg["history_years"]))
     weekly = align_weekly(
         fetch_weekly_price_data(
-            symbols, trade_date, max(lookback_years, int(cfg["history_years"])),
+            symbols,
+            trade_date,
+            history_years,
             required=required_market_symbols(rotation_yaml),
         )
     )
@@ -156,10 +143,37 @@ def _compute_curve_stats(trade_date: str, cfg: dict, cache_dir: Path) -> CurveSt
     rebalance_dates = all_dates[(all_dates >= window_start) & (all_dates <= trade_ts)]
     if len(rebalance_dates) < 10:
         return None
+
     engine_cls = import_engine_class(cfg)
     config_path = isolated_config_path(rotation_yaml, cache_dir)
-    returns = _portfolio_returns(engine_cls, config_path, weekly, rebalance_dates)
-    return _summarize(returns, trade_date, rebalance_dates[0])
+    schedule = _weight_schedule(engine_cls, config_path, weekly, rebalance_dates)
+
+    engine = resolve_backtest_engine(cfg)
+    if engine == ENGINE_AKQUANT:
+        try:
+            ohlcv = fetch_weekly_ohlcv(
+                tradeable_symbols(rotation_yaml),
+                trade_date,
+                history_years,
+            )
+            restricted, dropped = restrict_schedule(schedule, set(ohlcv))
+            if dropped:
+                logger.info(
+                    "quant backtest: %d symbol(s) without weekly OHLCV are treated as cash: %s",
+                    len(dropped),
+                    dropped,
+                )
+            stats = akquant_curve_stats(ohlcv, restricted, cfg, trade_date)
+            if stats is not None:
+                return stats
+            logger.warning("AKQuant produced no curve stats; using the internal replay")
+        except Exception as exc:
+            logger.warning(
+                "AKQuant backtest failed (%s: %s); using the internal replay",
+                type(exc).__name__,
+                exc,
+            )
+    return internal_curve_stats(weekly, schedule, trade_date)
 
 
 def get_strategy_curve_stats(trade_date: str, cfg: dict | None = None) -> CurveStats | None:

@@ -34,7 +34,12 @@ def _rate_limited(*args, **kwargs):
 
 @pytest.fixture
 def yahoo(monkeypatch, tmp_path):
-    set_config({"data_cache_dir": str(tmp_path)})
+    set_config({
+        "data_cache_dir": str(tmp_path),
+        # This test is about Yahoo's rate limit, so the live global-news path
+        # must not be served by Eastmoney first.
+        "tool_vendors": {"get_global_news": "yfinance"},
+    })
     monkeypatch.setattr(common.time, "sleep", lambda seconds: None)
     for module in (common, fundamentals):
         monkeypatch.setattr(module, "vendor_reachable", lambda url: True)
@@ -47,7 +52,7 @@ def yahoo(monkeypatch, tmp_path):
     pytest.param(get_indicators, ("AAPL", "rsi", DAY, 5), id="indicators"),
     pytest.param(get_verified_market_snapshot, ("AAPL", DAY), id="snapshot"),
     pytest.param(get_news, ("AAPL", "2026-09-10", DAY), id="news"),
-    pytest.param(get_global_news, (DAY, 7, 5), id="global_news"),
+    pytest.param(get_global_news, (get_current_date(), 7, 5), id="global_news"),
     pytest.param(get_insider_transactions, ("AAPL",), id="insider"),
 ])
 def test_a_rate_limit_that_outlasts_the_retries_is_reported_as_one(yahoo, tool, args):

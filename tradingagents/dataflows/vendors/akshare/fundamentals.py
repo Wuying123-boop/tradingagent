@@ -1,8 +1,9 @@
-"""AKShare 基本面：A 股财务报表与公司概览。
+"""AKShare 基本面：A 股与港股财务报表、公司概览。
 
-报表通过 AKShare 取自东财 F10 端点。东财给每份报告标注的是公告日期
-（``NOTICE_DATE``），而不只是其覆盖的报告期，所以历史运行可以拿到在分析日
-实际已公开的数字，不必像无日期标注的 Yahoo 供应商那样直接扣留报表。
+报表通过 AKShare 取自东财 F10 端点。A 股给每份报告标注公告日期
+（``NOTICE_DATE``），历史运行可以拿到在分析日实际已公开的数字；港股
+报表没有公告日期，因此历史运行按报告期加一个保守的披露滞后来处理，
+并在报告头明确说明这一假设。
 
 概览（``get_fundamentals``）混合了当前时点的公司资料与最新报告的指标，
 因此对过去日期按 Yahoo 供应商遵循的同一规则扣留
@@ -13,11 +14,14 @@ from __future__ import annotations
 
 import pandas as pd
 
+from tradingagents.dataflows.cn_market import cn_listing
 from tradingagents.dataflows.date_window import (
+    is_historical,
     withhold_live_profile,
     withhold_undated_statements,
 )
-from tradingagents.dataflows.errors import NoMarketDataError
+from tradingagents.dataflows.errors import NoMarketDataError, VendorNotConfiguredError
+from tradingagents.dataflows.symbols import normalize_symbol
 
 from .common import (
     a_share_listing,
@@ -32,42 +36,49 @@ from .common import (
 # 精选的报表行。东财每份报表返回 300+ 列，多数细节交易决策根本不会读；
 # 每个条目列出同一行在不同 API 版本中用过的英文与中文拼写。
 _BALANCE_FIELDS = (
-    ("Total Assets", ("TOTAL_ASSETS", "资产总计")),
-    ("Total Liabilities", ("TOTAL_LIABILITIES", "负债合计")),
-    ("Total Equity", ("TOTAL_EQUITY", "所有者权益(或股东权益)合计")),
-    ("Equity (Parent)", ("TOTAL_PARENT_EQUITY", "归属于母公司所有者权益合计")),
-    ("Cash", ("MONETARYFUNDS", "货币资金")),
-    ("Receivables", ("ACCOUNTS_RECE", "应收账款")),
+    ("Total Assets", ("TOTAL_ASSETS", "资产总计", "总资产")),
+    ("Total Liabilities", ("TOTAL_LIABILITIES", "负债合计", "总负债")),
+    ("Total Equity", ("TOTAL_EQUITY", "所有者权益(或股东权益)合计", "股东权益合计", "总权益")),
+    ("Equity (Parent)", ("TOTAL_PARENT_EQUITY", "归属于母公司所有者权益合计",
+                         "本公司权益持有人应占权益", "股东权益")),
+    ("Cash", ("MONETARYFUNDS", "货币资金", "现金及现金等价物", "现金及等价物")),
+    ("Receivables", ("ACCOUNTS_RECE", "应收账款", "贸易应收款项", "应收帐款")),
     ("Inventory", ("INVENTORY", "存货")),
-    ("Fixed Assets", ("FIXED_ASSET", "固定资产")),
+    ("Fixed Assets", ("FIXED_ASSET", "固定资产", "物业、厂房及设备")),
     ("Goodwill", ("GOODWILL", "商誉")),
     ("Short-term Loans", ("SHORT_LOAN", "短期借款")),
     ("Long-term Loans", ("LONG_LOAN", "长期借款")),
-    ("Payables", ("ACCOUNTS_PAYABLE", "应付账款")),
+    ("Payables", ("ACCOUNTS_PAYABLE", "应付账款", "贸易应付款项", "应付帐款")),
 )
 
 _INCOME_FIELDS = (
-    ("Total Revenue", ("TOTAL_OPERATE_INCOME", "营业总收入")),
-    ("Operating Revenue", ("OPERATE_INCOME", "营业收入")),
+    ("Total Revenue", ("TOTAL_OPERATE_INCOME", "营业总收入", "营业额")),
+    ("Operating Revenue", ("OPERATE_INCOME", "营业收入", "收益")),
     ("Operating Cost", ("OPERATE_COST", "营业成本")),
-    ("Operating Profit", ("OPERATE_PROFIT", "营业利润")),
-    ("Total Profit", ("TOTAL_PROFIT", "利润总额")),
-    ("Net Profit", ("NETPROFIT", "净利润")),
-    ("Net Profit (Parent)", ("PARENT_NETPROFIT", "归属于母公司所有者的净利润")),
-    ("Basic EPS", ("BASIC_EPS", "基本每股收益")),
+    ("Operating Profit", ("OPERATE_PROFIT", "营业利润", "经营溢利")),
+    ("Total Profit", ("TOTAL_PROFIT", "利润总额", "除税前溢利")),
+    ("Net Profit", ("NETPROFIT", "净利润", "期内溢利", "除税后溢利")),
+    ("Net Profit (Parent)", ("PARENT_NETPROFIT", "归属于母公司所有者的净利润",
+                             "本公司权益持有人应占溢利", "股东应占溢利")),
+    ("Basic EPS", ("BASIC_EPS", "基本每股收益", "每股基本盈利")),
     ("Diluted EPS", ("DILUTED_EPS", "稀释每股收益")),
-    ("Selling Expense", ("SALE_EXPENSE", "销售费用")),
-    ("Admin Expense", ("MANAGE_EXPENSE", "管理费用")),
-    ("Finance Expense", ("FINANCE_EXPENSE", "财务费用")),
+    ("Selling Expense", ("SALE_EXPENSE", "销售费用", "销售及分销费用")),
+    ("Admin Expense", ("MANAGE_EXPENSE", "管理费用", "行政开支")),
+    ("Finance Expense", ("FINANCE_EXPENSE", "财务费用", "融资成本")),
 )
 
 _CASHFLOW_FIELDS = (
-    ("Operating Cash Flow", ("NETCASH_OPERATE", "经营活动产生的现金流量净额")),
-    ("Investing Cash Flow", ("NETCASH_INVEST", "投资活动产生的现金流量净额")),
-    ("Financing Cash Flow", ("NETCASH_FINANCE", "筹资活动产生的现金流量净额")),
-    ("Cash Increase", ("CCE_ADD", "现金及现金等价物净增加额")),
+    ("Operating Cash Flow", ("NETCASH_OPERATE", "经营活动产生的现金流量净额",
+                            "经营活动所得现金净额", "经营业务现金净额")),
+    ("Investing Cash Flow", ("NETCASH_INVEST", "投资活动产生的现金流量净额",
+                             "投资活动所用现金净额", "投资业务现金净额")),
+    ("Financing Cash Flow", ("NETCASH_FINANCE", "筹资活动产生的现金流量净额",
+                             "融资活动所得现金净额", "融资业务现金净额")),
+    ("Cash Increase", ("CCE_ADD", "现金及现金等价物净增加额",
+                       "现金及现金等价物增加净额", "现金净额")),
     ("Cash from Sales", ("SALES_SERVICES", "销售商品、提供劳务收到的现金")),
-    ("Capex", ("CONSTRUCT_LONG_ASSET", "购建固定资产、无形资产和其他长期资产支付的现金")),
+    ("Capex", ("CONSTRUCT_LONG_ASSET", "购建固定资产、无形资产和其他长期资产支付的现金",
+               "购置物业、厂房及设备", "购建固定资产")),
 )
 
 _MAX_PERIODS = 8
@@ -106,6 +117,107 @@ def _resolved_columns(frame: pd.DataFrame, fields) -> list[tuple[str, str]]:
     return resolved
 
 
+_HK_STATEMENT_INDICATORS = {
+    "Balance Sheet": "资产负债表",
+    "Income Statement": "利润表",
+    "Cash Flow": "现金流量表",
+}
+
+
+def _hk_publication_lag(period) -> int:
+    """港股披露滞后假设：年报 120 天、半年/季报 60 天。"""
+    return 120 if pd.Timestamp(period).month == 12 else 60
+
+
+def _hk_statement(
+    ticker: str,
+    code: str,
+    freq: str,
+    as_of_date: str | None,
+    title: str,
+    fields,
+) -> str:
+    """港股报表（东财 HK F10，长表 → 宽表）。
+
+    港股报表没有公告日期，历史运行按“报告期 + 保守披露滞后”判断是否已公开，
+    并在报告头明确写出这一假设。
+    """
+    canonical = normalize_symbol(ticker)
+    ak = import_akshare()
+    annual = str(freq).lower() == "annual"
+    indicator = _HK_STATEMENT_INDICATORS[title]
+    frame = call(
+        f"{title} for {canonical}",
+        ak.stock_financial_hk_report_em,
+        symbol=code,
+        indicator=indicator,
+        period="年度" if annual else "报告期",
+    )
+    if (
+        frame is None
+        or frame.empty
+        or not {"报告期", "项目名称", "金额"} <= set(frame.columns)
+    ):
+        raise NoMarketDataError(
+            ticker, canonical, f"AKShare returned no usable HK {title.lower()} rows"
+        )
+
+    frame = frame.copy()
+    frame["_period"] = frame["报告期"].map(to_date)
+    frame = frame[frame["_period"].notna()]
+    frame["金额"] = pd.to_numeric(frame["金额"], errors="coerce")
+
+    as_of = to_date(as_of_date)
+    if as_of is not None:
+        frame = frame[frame["_period"] <= as_of]
+        if is_historical(as_of_date):
+            periods = pd.to_datetime(frame["_period"])
+            lag = periods.map(_hk_publication_lag)
+            public = periods + pd.to_timedelta(lag, unit="D")
+            frame = frame[public <= pd.Timestamp(as_of)]
+            point_in_time = (
+                f"periods through {as_of.isoformat()}; reports are assumed public "
+                "60 (interim) / 120 (annual) days after the period ends"
+            )
+        else:
+            point_in_time = f"periods through {as_of.isoformat()}"
+    else:
+        point_in_time = "all available periods"
+
+    if frame.empty:
+        raise NoMarketDataError(
+            ticker, canonical, f"no HK {title.lower()} announced by {as_of_date}"
+        )
+
+    pivot = frame.pivot_table(
+        index="_period", columns="项目名称", values="金额", aggfunc="first"
+    ).sort_index(ascending=False).head(_MAX_PERIODS)
+    columns = []
+    for label, names in fields:
+        for name in names:
+            if name in pivot.columns:
+                columns.append((label, name))
+                break
+    if not columns:
+        raise NoMarketDataError(
+            ticker, canonical, f"AKShare HK {title.lower()} has no recognised fields"
+        )
+
+    headers = ["Period", *(label for label, _ in columns)]
+    rows = [
+        [pd.Timestamp(period).date().isoformat(), *(cell(row[column]) for _, column in columns)]
+        for period, row in pivot.iterrows()
+    ]
+    header = (
+        f"# {title} for {canonical} ({freq}) [AKShare HK]\n"
+        f"- Source: AKShare · Eastmoney HK F10\n"
+        f"- Point in time: {point_in_time}\n"
+        f"- Units: as reported by the company\n"
+        f"- Showing the latest {len(pivot)} periods\n\n"
+    )
+    return header + markdown_table(headers, rows)
+
+
 def _statement(
     ticker: str,
     freq: str,
@@ -115,6 +227,9 @@ def _statement(
     quarterly_name: str,
     annual_name: str,
 ) -> str:
+    listing = cn_listing(ticker)
+    if listing is not None and listing[0] == "hk":
+        return _hk_statement(ticker, listing[1], freq, as_of_date, title, fields)
     canonical, exchange, code = a_share_listing(ticker, "statements")
     ak = import_akshare()
     annual = str(freq).lower() == "annual"
@@ -237,9 +352,44 @@ def _financial_abstract(ak, code: str) -> str | None:
     return f"## Key financial indicators (latest reported periods)\n\n{markdown_table(headers, rows)}"
 
 
+def _hk_overview(ak, canonical: str, code: str) -> str:
+    sections: list[str] = []
+    profile = call("HK company profile", ak.stock_hk_company_profile_em, symbol=code)
+    if profile is not None and not profile.empty:
+        rows = [
+            [str(column), cell(profile.iloc[0][column])]
+            for column in profile.columns
+        ]
+        sections.append(
+            "## Company profile\n\n" + markdown_table(["Field", "Value"], rows)
+        )
+
+    indicators = call(
+        "HK financial indicators", ak.stock_hk_financial_indicator_em, symbol=code
+    )
+    if indicators is not None and not indicators.empty:
+        headers = [str(column) for column in indicators.columns]
+        rows = [
+            [cell(value) for value in row]
+            for row in indicators.head(_OVERVIEW_ROWS).itertuples(index=False, name=None)
+        ]
+        sections.append(
+            "## Latest financial indicators\n\n" + markdown_table(headers, rows)
+        )
+
+    if not sections:
+        raise NoMarketDataError(canonical, canonical, "AKShare returned no HK fundamental fields")
+    return f"# Company Fundamentals for {canonical} [AKShare HK]\n\n" + "\n\n".join(sections)
+
+
 def get_fundamentals(ticker: str, as_of_date: str | None = None) -> str:
-    """A 股公司资料加上最新报告的关键指标。"""
-    canonical, _, code = a_share_listing(ticker, "fundamentals")
+    """A 股/港股公司资料加上最新报告的关键指标。"""
+    canonical = normalize_symbol(ticker)
+    listing = cn_listing(canonical)
+    if listing is None or listing[0] not in ("sh", "sz", "hk"):
+        raise VendorNotConfiguredError(
+            f"AKShare fundamentals cover A-share and HK listings only, not {canonical!r}"
+        )
 
     # 市值和公司资料都是当前时点的值，没有历史版本，
     # 所以过去日期只会得到共用的扣留说明。
@@ -248,6 +398,10 @@ def get_fundamentals(ticker: str, as_of_date: str | None = None) -> str:
         return withheld
 
     ak = import_akshare()
+    if listing[0] == "hk":
+        return _hk_overview(ak, canonical, listing[1])
+
+    _, _, code = a_share_listing(canonical, "fundamentals")
     sections: list[str] = []
 
     profile = call("company profile", ak.stock_individual_info_em, symbol=code)

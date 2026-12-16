@@ -23,16 +23,20 @@ _DEFAULT_LOOKBACK_DAYS = 365
 _MAX_ROWS = 40
 
 # 别名 -> (AKShare 函数, 标题, 假定的发布滞后天数)。
-# LPR 不需要：它的 ``TRADE_DATE`` 列本身就是公告日期。
+# LPR 不需要滞后：它的``日期``列本身就是利率调整/公告日。
+# 函数名按 akshare 1.20 的接口：旧版的 macro_china_lpr / money_supply /
+# shrzgm 已被 interest_rate_lpr_em 等替代。
 _MACRO_SERIES: dict[str, tuple[str, str, int]] = {
     "cn_cpi": ("macro_china_cpi", "China CPI (monthly)", 25),
     "cn_ppi": ("macro_china_ppi", "China PPI (monthly)", 25),
     "cn_pmi": ("macro_china_pmi", "China PMI (monthly)", 1),
-    "cn_lpr": ("macro_china_lpr", "China Loan Prime Rate", 0),
-    "cn_m2": ("macro_china_money_supply", "China Money Supply M0/M1/M2", 30),
-    "cn_money_supply": ("macro_china_money_supply", "China Money Supply M0/M1/M2", 30),
+    "cn_lpr": ("interest_rate_lpr_em", "China Loan Prime Rate", 0),
+    "cn_m2": ("macro_china_money_supply_em", "China Money Supply M0/M1/M2", 30),
+    "cn_money_supply": ("macro_china_money_supply_em", "China Money Supply M0/M1/M2", 30),
     "cn_gdp": ("macro_china_gdp", "China GDP (quarterly, cumulative)", 75),
-    "cn_social_financing": ("macro_china_shrzgm", "China Aggregate Financing (monthly)", 30),
+    "cn_social_financing": (
+        "macro_china_social_financing", "China Aggregate Financing (monthly)", 30
+    ),
     "cn_unemployment": ("macro_china_urban_unemployment", "China Surveyed Urban Unemployment", 30),
 }
 
